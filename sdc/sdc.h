@@ -51,4 +51,9 @@ struct sdc_ctx {
 	struct sdc_telemetry_ctx tele_ctx;		/** Telemetry context*/
 	uint32_t hash_seed;				/** Hash seed for macdb */
 };
+
+extern int sdc_add_tracked_if_by_name(const char *ifname);
+extern void sdc_del_tracked_if_by_name(const char *ifname);
+extern void sdc_clear_tracked_if(void);
+
 #endif

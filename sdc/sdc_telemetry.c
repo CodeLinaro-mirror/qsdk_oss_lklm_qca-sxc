@@ -14,6 +14,11 @@ static void sdc_telemetry_deq_interrupt_user(struct sdc_telemetry_ctx *ctx)
 {
 	struct sdc_telemetry_buf *buf = NULL;
 
+	if (!ctx->write_allowed) {
+		DEBUG_INFO("Write buffer not available.\n");
+		return;
+	}
+
 	/*
 	 * check if theres data in the queue to be sent to userspace.
 	 * If not, just clear the in_use flag.
@@ -34,9 +39,11 @@ static void sdc_telemetry_deq_interrupt_user(struct sdc_telemetry_ctx *ctx)
 	/*
 	 * Copy the buffer and interrupt the user.
 	 */
-	printk("%pM Sending Device info to userspace\n", buf->mac);
+	DEBUG_INFO("%pM Sending Device info to userspace\n", buf->mac);
 	memcpy(ctx->mmap_buf, buf, ctx->mmap_size);
-	wake_up_interruptible(&ctx->waitq);
+	ctx->write_allowed = false;
+	mmap_telemetry_notify(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC, 0, ctx->mmap_size);
+
 	kfree(buf);
 }
 
@@ -172,6 +179,57 @@ bool sdc_telemetry_enqueue(struct sdc_telemetry_ctx *ctx, struct sdc_telemetry_b
 	return true;
 }
 
+/*
+ * sdc_telemetry_notifier_call
+ *
+ * SDC notifier callback function
+ */
+static int sdc_telemetry_notifier_call(struct notifier_block *nb, unsigned long action, void *data)
+{
+	int ret;
+	struct sdc_telemetry_msg_req *req = (struct sdc_telemetry_msg_req *)data;
+
+	DEBUG_INFO("SDC Notifier function\n");
+	switch (req->msg_type) {
+	case SDC_TELEMETRY_MSG_ADDIF:
+		DEBUG_INFO("sdc_telemetry_notifier_call: add intf_name %s\n", req->msg.add_del_if.ifname);
+		ret = sdc_add_tracked_if_by_name(req->msg.add_del_if.ifname);
+		if (ret)
+			DEBUG_ERR("Failed to track if %s. Err: %d\n", req->msg.add_del_if.ifname, ret);
+
+		break;
+
+	case SDC_TELEMETRY_MSG_DELIF:
+		DEBUG_INFO("sdc_telemetry_notifier_call: del intf_name %s\n", req->msg.add_del_if.ifname);
+		sdc_del_tracked_if_by_name(req->msg.add_del_if.ifname);
+		break;
+
+	case SDC_TELEMETRY_MSG_CLEAR:
+		DEBUG_INFO("Clear all tracked interfaces\n");
+		sdc_clear_tracked_if();
+		break;
+
+	case SDC_TELEMETRY_MSG_RESET:
+		DEBUG_INFO("Write region read by userspace, reset write bit.\n");
+		sdc_ctx.tele_ctx.write_allowed = true;
+
+	default:
+		break;
+
+	}
+
+	return NOTIFY_OK;
+}
+
+/*
+ * sdc_notifier
+ *
+ * Define a notifier block
+ */
+static struct notifier_block sdc_notifier = {
+	.notifier_call = sdc_telemetry_notifier_call,
+};
+
 int sdc_telemetry_init(struct sdc_telemetry_ctx *ctx)
 {
 	int ret;
@@ -181,14 +239,16 @@ int sdc_telemetry_init(struct sdc_telemetry_ctx *ctx)
 		return ret;
 	}
 
-	ctx->mmap_buf = mmap_telemetry_alloc_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_NSS,
-						MMAP_TELEMETRY_MEM_TYPE_NSS_DEV_CLF,
+	mmap_telemetry_register_notifier(&sdc_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
+	ctx->mmap_buf = mmap_telemetry_alloc_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC,
+						MMAP_TELEMETRY_MEM_TYPE_SDC,
 						SDC_TELEMETRY_BUF_SZ , false);
 	if (!ctx->mmap_buf) {
 		misc_deregister(&sdc_telemetry_miscdev);
 		return -ENOMEM;
 	}
 
+	ctx->write_allowed = true;
 	ctx->mmap_size = SDC_TELEMETRY_BUF_SZ;
 	ctx->mmap_empty = true;
 
@@ -229,6 +289,8 @@ void sdc_telemetry_deinit(struct sdc_telemetry_ctx *ctx)
 	/*
 	 * Free MMAP memory.
 	 */
-	mmap_telemetry_free_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_NSS, MMAP_TELEMETRY_MEM_TYPE_NSS_DEV_CLF);
+	mmap_telemetry_free_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
+	mmap_telemetry_unregister_notifier(&sdc_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
+
 	misc_deregister(&sdc_telemetry_miscdev);
 }

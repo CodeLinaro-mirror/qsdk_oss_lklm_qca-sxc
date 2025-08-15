@@ -163,7 +163,7 @@ static unsigned int sdc_nf_ingress_hook(void *priv, struct sk_buff *skb,
 /*
  * Function to add a new interface to track.
  */
-static int sdc_add_tracked_if_by_name(const char *ifname)
+int sdc_add_tracked_if_by_name(const char *ifname)
 {
 	struct sdc_tracked_if *tif = NULL;
 	struct nf_hook_ops *ops = NULL;
@@ -259,7 +259,7 @@ static void sdc_del_tracked_if(struct sdc_tracked_if *tif)
 /*
  * Function to delete a tracked interface via its name.
  */
-static void sdc_del_tracked_if_by_name(const char *ifname)
+void sdc_del_tracked_if_by_name(const char *ifname)
 {
 	struct sdc_tracked_if *tif = NULL;
 	int i = 0;
@@ -282,7 +282,7 @@ static void sdc_del_tracked_if_by_name(const char *ifname)
 /*
  * Function to clear all tracked interface.
  */
-static void sdc_clear_tracked_if(void)
+void sdc_clear_tracked_if(void)
 {
 	struct sdc_tracked_if *tif = NULL;
 	int i = 0;
