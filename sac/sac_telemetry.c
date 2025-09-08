@@ -11,7 +11,7 @@
 /*
  * To identify if mmap data is read by userspace
  */
-static bool write_en;
+static bool telemetry_write_en;
 
 /*
  * No of outstanding DNS response in telemetry queue
@@ -24,10 +24,11 @@ static uint16_t count;
  */
 bool sac_telemetry_send_data(struct sac_ctx *ctx, uint8_t *data, uint32_t data_len)
 {
-	if (!write_en) {
+	if (!telemetry_write_en) {
 		/*
 		 * TODO: add retry logic.
 		 */
+		atomic64_inc(&ctx->stats.dns_write_dis);
 		DEBUG_ERROR("Data write disabled, outstanding count: %d\n", count);
 		return false;
 	}
@@ -42,7 +43,8 @@ bool sac_telemetry_send_data(struct sac_ctx *ctx, uint8_t *data, uint32_t data_l
 	 * Prevent sending DNS response if we have reached the limit.
 	 */
 	if (++count > SAC_TELEMETRY_DNS_RESPONSE_COUNT_MAX) {
-		write_en = false;
+		telemetry_write_en = false;
+		atomic64_inc(&ctx->stats.dns_tx_limit_reached);
 	}
 
 	DEBUG_INFO("DNS response sent of len: %d, outstanding count: %d \n", data_len, count);
@@ -56,6 +58,7 @@ bool sac_telemetry_send_data(struct sac_ctx *ctx, uint8_t *data, uint32_t data_l
 static int sac_telemetry_recv_cb(struct notifier_block *nb, unsigned long action, void *data)
 {
 	struct sac_telemetry_request *req = (struct sac_telemetry_request *)data;
+	struct sac_ctx *ctx = &sac_ctx_g;
 
 	DEBUG_TRACE("SAC Notifier message type: %d\n", req->msg_type);
 
@@ -73,8 +76,9 @@ static int sac_telemetry_recv_cb(struct notifier_block *nb, unsigned long action
 		break;
 
 	case SAC_TELEMETRY_MSG_TYPE_RESET:
-		write_en = true;
+		telemetry_write_en = true;
 		count--;
+		atomic64_inc(&ctx->stats.dns_rx_ack);
 		break;
 
 	default:
@@ -112,7 +116,7 @@ int sac_telemetry_init(struct sac_ctx *ctx)
 
 	ctx->mmap_size = SAC_TELEMETRY_BUF_SZ;
 	ctx->mmap_offset = 0;
-	write_en = true;
+	telemetry_write_en = true;
 	count = 0;
 
 	DEBUG_INFO("Allocated mmap of size %u for SAC, mmap_buf: %px\n", ctx->mmap_size, ctx->mmap_buf);
@@ -130,7 +134,7 @@ void sac_telemetry_deinit(struct sac_ctx *ctx)
 	 */
 	mmap_telemetry_unregister_notifier(&sac_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SAC);
 	mmap_telemetry_free_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SAC);
-	write_en = false;
+	telemetry_write_en = false;
 	ctx->mmap_buf = NULL;
 	ctx->mmap_offset = 0;
 

@@ -7,6 +7,7 @@
 
 #include <linux/netdevice.h>
 #include <linux/netfilter.h>
+#include <linux/atomic.h>
 
 #define SAC_MAX_PRINT_OUTPUT	512
 #define SAC_DNS_SPORT		53
@@ -24,7 +25,7 @@
         pr_info("[INFO ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
 #define DEBUG_TRACE(fmt, ...) \
-        pr_debug("[INFO ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+        pr_debug("[TRACE ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
 /*
  * sac_tracked_iface
@@ -46,21 +47,47 @@ struct sac_iface_data {
 };
 
 /*
+ * sac_stats
+ *	SAC driver stats
+ *
+ * After adding a new member here, make sure to update the sac_stats_string.
+ */
+struct sac_stats {
+	atomic64_t sac_enable;			/* SAC driver enable status */
+	atomic64_t enable_count;		/* Driver enable count */
+	atomic64_t disable_count;		/* Driver disable count */
+	atomic64_t iface_cfg_rx;		/* Interface configuration received */
+	atomic64_t mmap_offset;			/* Current memory offset for m-mapped region */
+	atomic64_t invalid_l4;			/* Invalid L4 payload or data */
+
+	atomic64_t dns_parse_success;		/* DNS parsing success */
+	atomic64_t dns_parse_fail;		/* DNS parsing failure */
+	atomic64_t dns_no_valid_ip4;		/* No valid IPv4 address extracted */
+	atomic64_t dns_no_valid_ip6;		/* No valid IPv6 address extracted */
+	atomic64_t dns_uncompressed_name;	/* DNS answer with uncompressed name */
+	atomic64_t dns_tx_success;		/* Success in sending DNS response to telemetry */
+	atomic64_t dns_tx_fail;			/* Failure in sending DNS response to telemetry */
+	atomic64_t dns_tx_limit_reached;	/* Reached max no of outstanding DNS response */
+	atomic64_t dns_rx_ack;			/* Ack received from user space */
+	atomic64_t dns_write_dis;		/* DNS response send is disabled */
+};
+
+/*
  * sac_ctx
  *	SAC driver context.
  */
 struct sac_ctx {
 	struct sac_tracked_iface *tif[SAC_MAX_IFACE];
 					/* Array of tracked interface */
-	struct dentry *dir;		/* Debugfs entry */
+	struct dentry *dir;		/* Parent debugfs entry */
 	uint8_t num_devs;		/* No of interface */
 	uint16_t mmap_size;		/* Memory mapped buffer size */
 	uint32_t mmap_offset;		/* Memory mapped buffer offset */
 	void* mmap_buf;			/* Memory mapped buffer pointer */
 	bool enable;			/* Global enable flag for SAC driver */
 	spinlock_t lock;		/* Global lock for SAC context.*/
+	struct sac_stats stats;		/* Driver stats */
 };
-
 
 void sac_enable(void);
 void sac_disable(void);

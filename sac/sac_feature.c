@@ -41,6 +41,7 @@
 static bool sac_feature_parse_dns_name_and_ip(const uint8_t *l4_data, uint16_t len, struct sac_feature_dns_info *dns)
 {
 	struct sac_feature_dns_header *dns_hdr;
+	struct sac_ctx *ctx = &sac_ctx_g;
 	uint16_t query_count = 0;
 	uint16_t ans_count = 0;
 	uint16_t domain_len = 0;
@@ -63,7 +64,11 @@ static bool sac_feature_parse_dns_name_and_ip(const uint8_t *l4_data, uint16_t l
 
 	label_len = l4_data[pos++];
 	while (label_len && pos < len) {
-		/* TODO: add max length check */
+		if ((domain_len + label_len + 1) > SAC_FEATURE_DNS_NAME_SIZE_MAX) {
+			DEBUG_ERROR("Domain name too long for buffer\n");
+			return false;
+		}
+
 		memcpy(&dns->domain_name[domain_len], &l4_data[pos], label_len);
 		pos += label_len;
 		domain_len += label_len;
@@ -96,17 +101,19 @@ static bool sac_feature_parse_dns_name_and_ip(const uint8_t *l4_data, uint16_t l
 			pos += 2;
 		} else {
 			/*
-			 * TODO: Add a counter./
+			 * Uncompressed name follows the same format as in query.
+			 * TODO: handle this.
 			 */
 			DEBUG_WARN("Uncompressed name in answer!");
-			pos++;
+			atomic64_inc(&ctx->stats.dns_uncompressed_name);
+			return false;
 		}
 
 		/*
 		 * Safety check.
 		 */
 		if (pos + sizeof(struct sac_feature_dns_answer_info) > len) {
-			DEBUG_ERROR("Invalid frame\n");
+			DEBUG_ERROR("Invalid DNS frame\n");
 			return false;
 		}
 
@@ -122,7 +129,8 @@ static bool sac_feature_parse_dns_name_and_ip(const uint8_t *l4_data, uint16_t l
 			(data_len == SAC_FEATURE_IPV4_LEN)) {
 			memcpy(&dns->ip_addr, &l4_data[pos], SAC_FEATURE_IPV4_LEN);
 			if (dns->ip_addr[0] == SAC_FEATURE_ZERO_IP) {
-				DEBUG_WARN("Could not parse valid IP address\n");
+				atomic64_inc(&ctx->stats.dns_no_valid_ip4);
+				DEBUG_TRACE("Could not parse valid IP address\n");
 				return false;
 			}
 
@@ -131,7 +139,7 @@ static bool sac_feature_parse_dns_name_and_ip(const uint8_t *l4_data, uint16_t l
 		}
 
 		pos += data_len;
-		DEBUG_TRACE("Skip answer section\n");
+		DEBUG_TRACE("Skip answer section, data_len: %d\n", data_len);
 	}
 
 	return true;
@@ -151,12 +159,11 @@ void sac_feature_extract_dns(struct sac_ctx *ctx, struct udphdr *uh, bool is_mdn
 	struct sac_feature_dns_response response = {0};
 	struct sac_feature_dns_header *dns;
 	struct sac_feature_dns_info *dns_info;
+	struct sac_stats *stats = &ctx->stats;
 
 	if (!l4_payload || l4_len < sizeof(struct sac_feature_dns_header)) {
-		/*
-		 * TODO: Lets have some stats for this?
-		 */
-		DEBUG_ERROR("Invalid L4 payload or length\n");
+		DEBUG_TRACE("Invalid L4 payload or length\n");
+		atomic64_inc(&stats->invalid_l4);
 		return;
 	}
 
@@ -165,7 +172,7 @@ void sac_feature_extract_dns(struct sac_ctx *ctx, struct udphdr *uh, bool is_mdn
 	 */
 	dns = (struct sac_feature_dns_header *)l4_payload;
 	if (!(ntohs(dns->flags) & SAC_FEATURE_DNS_RESPONSE_MASK)) {
-		DEBUG_ERROR("Not a DNS response frame: 0x%X\n", dns->flags);
+		DEBUG_TRACE("Not a DNS response frame: 0x%X\n", dns->flags);
 		return;
 	}
 
@@ -178,10 +185,12 @@ void sac_feature_extract_dns(struct sac_ctx *ctx, struct udphdr *uh, bool is_mdn
 	dns_info->type = SAC_FEATURE_MSG_TYPE_DNS_IPV4;
 
 	if (!sac_feature_parse_dns_name_and_ip(l4_payload, l4_len, dns_info)) {
-		DEBUG_TRACE("Failed to parse DNS response\n");	/* TODO: add a counter */
+		DEBUG_TRACE("Failed to parse DNS response\n");
+		atomic64_inc(&stats->dns_parse_fail);
 		return;
 	}
 
+	atomic64_inc(&stats->dns_parse_success);
 	response.count++;
 	response.tot_len += dns_info->tot_len;
 	DEBUG_INFO("Queried domain name: %s, domain_len: %d, Resolved IP Address: %pI4, ttl: %d, mmap_offset: %d\n",
@@ -199,12 +208,14 @@ void sac_feature_extract_dns(struct sac_ctx *ctx, struct udphdr *uh, bool is_mdn
 	 * Try to send data to user space.
 	 */
 	if (!sac_telemetry_send_data(ctx, (uint8_t *)&response, response.tot_len)) {
-		/* TODO: Add a counter */
-		DEBUG_WARN("Failed to send data through telemetry\n");
+		DEBUG_TRACE("Failed to send data through telemetry\n");
+		atomic64_inc(&stats->dns_tx_fail);
 		spin_unlock_bh(&ctx->lock);
 		return;
 	}
 
 	ctx->mmap_offset += response.tot_len;
+	atomic64_inc(&stats->dns_tx_success);
+	atomic64_set(&stats->mmap_offset, ctx->mmap_offset);
 	spin_unlock_bh(&ctx->lock);
 }
