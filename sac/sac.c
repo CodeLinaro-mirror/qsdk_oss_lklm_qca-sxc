@@ -12,6 +12,80 @@
 
 struct sac_ctx sac_ctx_g;
 
+static char *sac_stats_string[] = {
+	"sac_enabled",
+	"enable_rx_count",
+	"disable_rx_count",
+	"iface_config_rx",
+	"mmap_offset",
+	"invalid_l4_payload",
+	"dns_parse_success",
+	"dns_parse_fail",
+	"dns_no_valid_ip4",
+	"dns_no_valid_ip6",
+	"dns_uncompressed_name",
+	"dns_tx_success",
+	"dns_tx_fail",
+	"dns_tx_limit_reached",
+	"dns_rx_ack",
+	"dns_write_dis",
+};
+
+/*
+ * sac_stats_show()
+ *	Called when reading the debugfs stats file
+ */
+static int sac_stats_show(struct seq_file *s, void *data)
+{
+	struct sac_ctx *ctx = (struct sac_ctx *)s->private;
+	uint64_t *stats_shadow;
+	int idx;
+
+	if (!ctx) {
+		DEBUG_ERROR("SAC Context not available.\n");
+		return 0;
+	}
+
+	stats_shadow = (uint64_t *)kmalloc(sizeof(struct sac_stats), GFP_KERNEL);
+	if (!stats_shadow) {
+		DEBUG_ERROR("Unable to allocate memory for stats.\n");
+		return -ENOMEM;
+	}
+
+	spin_lock_bh(&ctx->lock);
+	memcpy(stats_shadow, &ctx->stats, sizeof(struct sac_stats));
+	spin_unlock_bh(&ctx->lock);
+
+	seq_printf(s, "\nSAC driver stats:\n");
+	for (idx = 0; idx < (sizeof(struct sac_stats) / sizeof(uint64_t)); idx++) {
+		seq_printf(s, "%s:  %llu\n", sac_stats_string[idx], stats_shadow[idx]);
+	}
+
+	kfree(stats_shadow);
+	return 0;
+}
+
+/*
+ * sac_stats_open()
+ *	Called when opening the debugfs stats file.
+ */
+static int sac_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sac_stats_show, inode->i_private);
+}
+
+/*
+ * sac_stats_ops
+ *	File operations for SAC stats.
+ */
+static const struct file_operations sac_stats_ops = {
+	.owner     = THIS_MODULE,
+	.open      = sac_stats_open,
+	.read      = seq_read,
+	.llseek    = seq_lseek,
+	.release   = seq_release,
+};
+
 /*
  * sac_print_eth_header()
  *	Print ethernet header.
@@ -87,7 +161,6 @@ static unsigned int sac_nf_ingress_hook(void *priv, struct sk_buff *skb,
 	}
 
 	if (eh->h_proto != htons(ETH_P_IP)) {
-		DEBUG_ERROR("Unsupported eth proto: 0x%X\n", eh->h_proto);
 		return NF_ACCEPT;
 	}
 
@@ -102,7 +175,6 @@ static unsigned int sac_nf_ingress_hook(void *priv, struct sk_buff *skb,
 	 */
 	ih = (struct iphdr *)(skb->data);
 	if (ih->protocol != IPPROTO_UDP) {
-		DEBUG_ERROR("Unsupported ip header proto: 0x%X\n", ih->protocol);
 		return NF_ACCEPT;
 	}
 
@@ -243,28 +315,36 @@ done:
 
 /*
  * sac_del_tracked_iface()
- *	Removes tracked interfaces and unregister hook.
- *
- * Caller should hold the lock before calling this function.
+ *	Removes tracked interfaces and unregister netfilter hook.
  */
 static void sac_del_tracked_iface(struct sac_ctx *ctx)
 {
-	struct sac_tracked_iface *tif = NULL;
-	int idx = 0;
+	struct sac_tracked_iface *tif_to_remove[SAC_MAX_IFACE];
+	int idx, count = 0;
 
 	/*
-	 * Check if we are tracking this device and unregister the hook.
+	 * Find all interfaces to be removed.
 	 */
+	spin_lock_bh(&ctx->lock);
 	for (idx = 0; idx < SAC_MAX_IFACE; idx++) {
-		tif = ctx->tif[idx];
-		if (tif) {
-			DEBUG_INFO("Removing dev %s from tracked list\n", tif->dev->name);
-			nf_unregister_net_hook(&init_net, &tif->nf_hook);
-			dev_put(tif->dev);
-			kfree(tif);
+		if (ctx->tif[idx]) {
+			tif_to_remove[count++] = ctx->tif[idx];
 			ctx->tif[idx] = NULL;
-			ctx->num_devs--;
 		}
+	}
+
+	ctx->num_devs = 0;
+	spin_unlock_bh(&ctx->lock);
+
+	/*
+	 * Unregister the hook for the interfaces.
+	 */
+	for (idx = 0; idx < count; idx++) {
+		struct sac_tracked_iface *tif = tif_to_remove[idx];
+		DEBUG_INFO("Removing dev %s from tracked list\n", tif->dev->name);
+		nf_unregister_net_hook(&init_net, &tif->nf_hook);
+		dev_put(tif->dev);
+		kfree(tif);
 	}
 }
 
@@ -274,6 +354,7 @@ static void sac_del_tracked_iface(struct sac_ctx *ctx)
  */
 void sac_handle_iface_config(struct sac_iface_data *iface)
 {
+	struct sac_ctx *ctx = &sac_ctx_g;
 	char *name;
 
 	if (iface->count > SAC_MAX_IFACE) {
@@ -281,9 +362,11 @@ void sac_handle_iface_config(struct sac_iface_data *iface)
 		return;
 	}
 
-	spin_lock_bh(&sac_ctx_g.lock);
-	if (!sac_ctx_g.enable) {
-		spin_unlock_bh(&sac_ctx_g.lock);
+	spin_lock_bh(&ctx->lock);
+
+	atomic64_inc(&ctx->stats.iface_cfg_rx);
+	if (!ctx->enable) {
+		spin_unlock_bh(&ctx->lock);
 		DEBUG_WARN("SAC is not enabled\n");
 		return;
 	}
@@ -297,7 +380,7 @@ void sac_handle_iface_config(struct sac_iface_data *iface)
 		DEBUG_TRACE("SAC: Successfully enabled tracking for: %s\n", name);
 	}
 
-	spin_unlock_bh(&sac_ctx_g.lock);
+	spin_unlock_bh(&ctx->lock);
 }
 
 /*
@@ -310,12 +393,14 @@ void sac_disable(void)
 
 	spin_lock_bh(&ctx->lock);
 	sac_ctx_g.enable = false;
+	atomic64_set(&ctx->stats.sac_enable, 0);
+	atomic64_inc(&ctx->stats.disable_count);
+	spin_unlock_bh(&ctx->lock);
 
 	/*
 	 * Remove the interfaces from tracking list.
 	 */
-	sac_del_tracked_iface(&sac_ctx_g);
-	spin_unlock_bh(&ctx->lock);
+	sac_del_tracked_iface(ctx);
 
 	DEBUG_TRACE("SAC disabled.\n");
 }
@@ -326,9 +411,14 @@ void sac_disable(void)
  */
 void sac_enable(void)
 {
-	spin_lock_bh(&sac_ctx_g.lock);
-	sac_ctx_g.enable = true;
-	spin_unlock_bh(&sac_ctx_g.lock);
+	struct sac_ctx *ctx = &sac_ctx_g;
+
+	spin_lock_bh(&ctx->lock);
+	ctx->enable = true;
+
+	atomic64_set(&ctx->stats.sac_enable, 1);
+	atomic64_inc(&ctx->stats.enable_count);
+	spin_unlock_bh(&ctx->lock);
 
 	DEBUG_TRACE("SAC enabled.\n");
 }
@@ -339,19 +429,33 @@ void sac_enable(void)
  */
 static int __init sac_init(void)
 {
-	spin_lock_init(&sac_ctx_g.lock);
-	sac_ctx_g.enable = false;
-	sac_ctx_g.num_devs = 0;
+	struct sac_ctx *ctx = &sac_ctx_g;
 
-	sac_ctx_g.dir = debugfs_create_dir("sac", NULL);
-	if (!sac_ctx_g.dir) {
+	spin_lock_init(&ctx->lock);
+	ctx->enable = false;
+	ctx->num_devs = 0;
+
+	/*
+	 * Create debugfs entry.
+	 */
+	ctx->dir = debugfs_create_dir("qca-sac-drv", NULL);
+	if (!ctx->dir) {
 		DEBUG_ERROR("Failed to create debugfs dir for sac\n");
 		return -ENOMEM;
 	}
 
-	if (sac_telemetry_init(&sac_ctx_g)) {
+	/*
+	 * Add stats file.
+	 */
+	if (!debugfs_create_file("stats", S_IRUGO, ctx->dir, ctx, &sac_stats_ops)) {
+		DEBUG_ERROR("Failed to create sac stats file\n");
+		debugfs_remove_recursive(ctx->dir);
+		return -ENOMEM;
+	}
+
+	if (sac_telemetry_init(ctx)) {
 		DEBUG_ERROR("Failed to initialize telemetry context\n");
-		debugfs_remove_recursive(sac_ctx_g.dir);
+		debugfs_remove_recursive(ctx->dir);
 		return -ENOMEM;
 	}
 
