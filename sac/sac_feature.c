@@ -104,9 +104,12 @@ static bool sac_feature_parse_dns_name_and_ip(const uint8_t *l4_data, uint16_t l
 			 * Uncompressed name follows the same format as in query.
 			 * TODO: handle this.
 			 */
-			DEBUG_WARN("Uncompressed name in answer!");
+			DEBUG_TRACE("Uncompressed name in answer!");
 			atomic64_inc(&ctx->stats.dns_uncompressed_name);
-			return false;
+			while (l4_data[pos] != 0) {
+				pos += l4_data[pos] + 1;
+				pos += 1;
+			}
 		}
 
 		/*
@@ -122,19 +125,27 @@ static bool sac_feature_parse_dns_name_and_ip(const uint8_t *l4_data, uint16_t l
 		data_len = ntohs(ainfo->data_len);
 
 		/*
-		 * Get the IPv4 address, currently we take the first IP address from answer.
-		 * TODO: handle for IPv6.
+		 * Get the IPv4/IPv6 address, currently we take the first IP address from answer.
 		 */
 		if ((ntohs(ainfo->type) == SAC_FEATURE_DNS_RR_TYPE_A) &&
 			(data_len == SAC_FEATURE_IPV4_LEN)) {
 			memcpy(&dns->ip_addr, &l4_data[pos], SAC_FEATURE_IPV4_LEN);
 			if (dns->ip_addr[0] == SAC_FEATURE_ZERO_IP) {
 				atomic64_inc(&ctx->stats.dns_no_valid_ip4);
-				DEBUG_TRACE("Could not parse valid IP address\n");
+				DEBUG_TRACE("Could not parse valid IPv4 address\n");
 				return false;
 			}
 
+			dns->type = SAC_FEATURE_MSG_TYPE_DNS_IPV4;
 			dns->ttl = ntohl(ainfo->ttl);
+			DEBUG_TRACE("Resolved ipv4 address: %pI4 \n", &dns->ip_addr[0]);
+			break;
+		} else if ((ntohs(ainfo->type) == SAC_FEATURE_DNS_RR_TYPE_AAAA) &&
+				(data_len == SAC_FEATURE_IPV6_LEN)) {
+			memcpy(&dns->ip_addr, &l4_data[pos], SAC_FEATURE_IPV6_LEN);
+			dns->ttl = ntohl(ainfo->ttl);
+			dns->type = SAC_FEATURE_MSG_TYPE_DNS_IPV6;
+			DEBUG_TRACE("Resolved ipv6 address: %pI6 \n", &dns->ip_addr[0]);
 			break;
 		}
 
@@ -182,7 +193,6 @@ void sac_feature_extract_dns(struct sac_ctx *ctx, struct udphdr *uh, bool is_mdn
 	response.tot_len = SAC_FEATURE_DNS_RESPONSE_FIXED_LEN;
 	dns_info = &response.info[0];
 	dns_info->tot_len = SAC_FEATURE_DNS_ANSWER_FIXED_LEN;
-	dns_info->type = SAC_FEATURE_MSG_TYPE_DNS_IPV4;
 
 	if (!sac_feature_parse_dns_name_and_ip(l4_payload, l4_len, dns_info)) {
 		DEBUG_TRACE("Failed to parse DNS response\n");
@@ -193,14 +203,14 @@ void sac_feature_extract_dns(struct sac_ctx *ctx, struct udphdr *uh, bool is_mdn
 	atomic64_inc(&stats->dns_parse_success);
 	response.count++;
 	response.tot_len += dns_info->tot_len;
-	DEBUG_INFO("Queried domain name: %s, domain_len: %d, Resolved IP Address: %pI4, ttl: %d, mmap_offset: %d\n",
-			dns_info->domain_name, dns_info->tot_len, &dns_info->ip_addr, dns_info->ttl, ctx->mmap_offset);
+	DEBUG_TRACE("Queried domain name: %s, domain_len: %d, ttl: %d, mmap_offset: %d\n",
+			dns_info->domain_name, dns_info->tot_len, dns_info->ttl, ctx->mmap_offset);
 
 	/*
 	 * Check for offset overflow.
 	 */
 	spin_lock_bh(&ctx->lock);
-	if ((ctx->mmap_offset + response.tot_len) > ctx->mmap_size) {
+	if ((ctx->mmap_offset + SAC_FEATURE_DNS_RESPONSE_MAX_SIZE) > ctx->mmap_size) {
 		ctx->mmap_offset = 0;
 	}
 
@@ -214,7 +224,7 @@ void sac_feature_extract_dns(struct sac_ctx *ctx, struct udphdr *uh, bool is_mdn
 		return;
 	}
 
-	ctx->mmap_offset += response.tot_len;
+	ctx->mmap_offset += SAC_FEATURE_DNS_RESPONSE_MAX_SIZE;
 	atomic64_inc(&stats->dns_tx_success);
 	atomic64_set(&stats->mmap_offset, ctx->mmap_offset);
 	spin_unlock_bh(&ctx->lock);
