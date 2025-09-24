@@ -47,7 +47,7 @@ bool sac_telemetry_send_data(struct sac_ctx *ctx, uint8_t *data, uint32_t data_l
 		atomic64_inc(&ctx->stats.dns_tx_limit_reached);
 	}
 
-	DEBUG_INFO("DNS response sent of len: %d, outstanding count: %d \n", data_len, count);
+	DEBUG_TRACE("DNS response sent of len: %d, outstanding count: %d \n", data_len, count);
 	return true;
 }
 

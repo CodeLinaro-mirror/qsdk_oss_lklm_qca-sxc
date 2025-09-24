@@ -8,11 +8,13 @@
 #include <linux/udp.h>
 
 #define SAC_FEATURE_IPV4_LEN		(4)
+#define SAC_FEATURE_IPV6_LEN		(16)
 #define SAC_FEATURE_ZERO_IP		(0)
 
 /*
  * DNS specific defines.
  */
+#define SAC_FEATURE_DNS_RESPONSE_MAX_SIZE	(280)
 #define SAC_FEATURE_DNS_RESPONSE_MASK		(0x8000)
 #define SAC_FEATURE_DNS_NAME_SIZE_MAX		(254)
 #define SAC_FEATURE_DNS_RESPONSE_COUNT_MAX	(1)
@@ -32,6 +34,7 @@
 #define SAC_FEATURE_DNS_RR_TYPE_A	(1)
 #define SAC_FEATURE_DNS_RR_TYPE_CNAME	(5)
 #define SAC_FEATURE_DNS_RR_TYPE_TXT	(16)
+#define SAC_FEATURE_DNS_RR_TYPE_AAAA	(28)
 
 extern struct sac_ctx sac_ctx_g;
 

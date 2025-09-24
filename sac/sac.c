@@ -216,10 +216,12 @@ static unsigned int sac_nf_ingress_hook(void *priv, struct sk_buff *skb,
  * sac_register_nf_hook()
  *	Regsiter netfilter hook for the netdeivce.
  */
-static int sac_register_nf_hook(struct net_device *dev, struct sac_ctx *ctx, uint16_t index)
+static int sac_register_nf_hook(struct net_device *dev, struct sac_ctx *ctx)
 {
 	struct sac_tracked_iface *tif = NULL;
 	struct nf_hook_ops *ops = NULL;
+	bool status = false;
+	int idx  = 0;
 
 	tif = kzalloc(sizeof(struct sac_tracked_iface), GFP_KERNEL);
 	if (!tif) {
@@ -251,10 +253,30 @@ static int sac_register_nf_hook(struct net_device *dev, struct sac_ctx *ctx, uin
 	}
 
 	/*
-	 * Update the global entry.
+	 * Find the available space and update it
 	 */
-	ctx->tif[index] = tif;
-	ctx->num_devs++;
+	spin_lock_bh(&ctx->lock);
+	for (idx = 0; idx < SAC_MAX_IFACE; idx++) {
+		if (!ctx->tif[idx]) {
+			ctx->tif[idx] = tif;
+			ctx->num_devs++;
+			status = true;
+			break;
+		}
+	}
+
+	spin_unlock_bh(&ctx->lock);
+
+	/*
+	 * Failed to find an empty slot.
+	 * Although this should not happen as we have max check earlier.
+	 */
+	if (!status) {
+		DEBUG_ERROR("Failed to find an empty slot, unregister hook\n");
+		nf_unregister_net_hook(&init_net, ops);
+		kfree(tif);
+		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -267,7 +289,7 @@ static int sac_add_tracked_iface(const char *ifname)
 {
 	struct net_device *dev = NULL;
 	int status = 0;
-	int idx  = 0;
+	int idx = 0;
 
 	dev = dev_get_by_name(&init_net, ifname);
 	if (!dev) {
@@ -275,33 +297,29 @@ static int sac_add_tracked_iface(const char *ifname)
 		return -EINVAL;
 	}
 
+	spin_lock_bh(&sac_ctx_g.lock);
 	if (sac_ctx_g.num_devs >= SAC_MAX_IFACE) {
 		DEBUG_ERROR("Reached max limit\n");
+		spin_unlock_bh(&sac_ctx_g.lock);
 		status = -ENOSPC;
 		goto done;
 	}
 
 	for (idx = 0; idx < SAC_MAX_IFACE; idx++) {
 		if (sac_ctx_g.tif[idx] && sac_ctx_g.tif[idx]->dev == dev) {
-			status = -EEXIST;
 			DEBUG_WARN("Already tracking this device %s\n", ifname);
+			spin_unlock_bh(&sac_ctx_g.lock);
+			status = -EEXIST;
 			goto done;
 		}
 	}
 
-	/*
-	 * Find the first free index.
-	 */
-	for (idx = 0; idx < SAC_MAX_IFACE; idx++) {
-		if (!sac_ctx_g.tif[idx]) {
-			break;
-		}
-	}
+	spin_unlock_bh(&sac_ctx_g.lock);
 
 	/*
 	 * Register hook for the net device.
 	 */
-	status = sac_register_nf_hook(dev, &sac_ctx_g, idx);
+	status = sac_register_nf_hook(dev, &sac_ctx_g);
 	if (status) {
 		goto done;
 	}
@@ -362,11 +380,8 @@ void sac_handle_iface_config(struct sac_iface_data *iface)
 		return;
 	}
 
-	spin_lock_bh(&ctx->lock);
-
 	atomic64_inc(&ctx->stats.iface_cfg_rx);
 	if (!ctx->enable) {
-		spin_unlock_bh(&ctx->lock);
 		DEBUG_WARN("SAC is not enabled\n");
 		return;
 	}
@@ -379,8 +394,6 @@ void sac_handle_iface_config(struct sac_iface_data *iface)
 
 		DEBUG_TRACE("SAC: Successfully enabled tracking for: %s\n", name);
 	}
-
-	spin_unlock_bh(&ctx->lock);
 }
 
 /*
