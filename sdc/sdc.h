@@ -18,11 +18,18 @@
 #define DEBUG_ERR(fmt, ...) \
         pr_err("[ERROR][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
+#if defined(CONFIG_DYNAMIC_DEBUG)
+#define DEBUG_WARN(fmt, ...) \
+        pr_debug("[WARN][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+#define DEBUG_INFO(fmt, ...) \
+        pr_debug("[INFO][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+#else
 #define DEBUG_WARN(fmt, ...) \
         pr_warn("[WARN ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
 #define DEBUG_INFO(fmt, ...) \
         pr_info("[INFO ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+#endif
 
 #define SDC_MAX_IF 10
 #define SDC_MAX_PRINT_OUTPUT 512
