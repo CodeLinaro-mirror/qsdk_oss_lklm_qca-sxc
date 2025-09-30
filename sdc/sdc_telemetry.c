@@ -58,7 +58,7 @@ static void sdc_telemetry_work_handler(struct work_struct *work)
  */
 static ssize_t sdc_telemetry_write(struct file *file, const char __user *buf, size_t len, loff_t *ppos)
 {
-	struct sdc_telemetry_ctx *ctx = &sdc_ctx.tele_ctx;;
+	struct sdc_telemetry_ctx *ctx = &sdc_ctx.tele_ctx;
 	ctx->mmap_empty = true;
 	queue_work(system_wq, &ctx->work);
 	return len;
@@ -212,8 +212,11 @@ static int sdc_telemetry_notifier_call(struct notifier_block *nb, unsigned long 
 	case SDC_TELEMETRY_MSG_RESET:
 		DEBUG_INFO("Write region read by userspace, reset write bit.\n");
 		sdc_ctx.tele_ctx.write_allowed = true;
+		sdc_ctx.tele_ctx.mmap_empty = true;
+		break;
 
 	default:
+		DEBUG_WARN("Not a valid command %d\n", req->msg_type);
 		break;
 
 	}
