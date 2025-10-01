@@ -213,6 +213,8 @@ static int sdc_telemetry_notifier_call(struct notifier_block *nb, unsigned long 
 		DEBUG_INFO("Write region read by userspace, reset write bit.\n");
 		sdc_ctx.tele_ctx.write_allowed = true;
 		sdc_ctx.tele_ctx.mmap_empty = true;
+		queue_work(system_wq, &sdc_ctx.tele_ctx.work);
+
 		break;
 
 	default:
