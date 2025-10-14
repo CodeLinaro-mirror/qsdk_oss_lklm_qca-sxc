@@ -23,12 +23,13 @@ static char *sac_stats_string[] = {
 	"dns_parse_fail",
 	"dns_no_valid_ip4",
 	"dns_no_valid_ip6",
-	"dns_uncompressed_name",
 	"dns_tx_success",
 	"dns_tx_fail",
 	"dns_tx_limit_reached",
 	"dns_rx_ack",
 	"dns_write_dis",
+	"dns_unsupp_ans_type",
+	"dns_ans_noip",
 };
 
 /*

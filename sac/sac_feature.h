@@ -9,7 +9,8 @@
 
 #define SAC_FEATURE_IPV4_LEN		(4)
 #define SAC_FEATURE_IPV6_LEN		(16)
-#define SAC_FEATURE_ZERO_IP		(0)
+#define SAC_FEATURE_IS_IP_ADDR_NULL(a) \
+	((a[0] | a[1] | a[2] | a[3]) == 0)
 
 /*
  * DNS specific defines.
@@ -21,6 +22,7 @@
 #define SAC_FEATURE_DNS_ANSWER_FIXED_LEN	(24)
 #define SAC_FEATURE_DNS_RESPONSE_FIXED_LEN	(4)
 #define SAC_FEATURE_DNS_COMPRESSION_MASK	(0xC0)
+#define SAC_FEATURE_DNS_NAME_POINTER_MASK	(0x3F)
 
 /*
  * Message type to be sent to user space.
