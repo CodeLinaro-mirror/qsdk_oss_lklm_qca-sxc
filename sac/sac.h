@@ -64,12 +64,13 @@ struct sac_stats {
 	atomic64_t dns_parse_fail;		/* DNS parsing failure */
 	atomic64_t dns_no_valid_ip4;		/* No valid IPv4 address extracted */
 	atomic64_t dns_no_valid_ip6;		/* No valid IPv6 address extracted */
-	atomic64_t dns_uncompressed_name;	/* DNS answer with uncompressed name */
 	atomic64_t dns_tx_success;		/* Success in sending DNS response to telemetry */
 	atomic64_t dns_tx_fail;			/* Failure in sending DNS response to telemetry */
 	atomic64_t dns_tx_limit_reached;	/* Reached max no of outstanding DNS response */
 	atomic64_t dns_rx_ack;			/* Ack received from user space */
 	atomic64_t dns_write_dis;		/* DNS response send is disabled */
+	atomic64_t dns_unsupp_ans_type;		/* Unsupported DNS answer type */
+	atomic64_t dns_ans_noip;		/* No IP address in DNS response */
 };
 
 /*
