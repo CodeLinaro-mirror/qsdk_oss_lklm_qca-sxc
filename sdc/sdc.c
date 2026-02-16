@@ -2,16 +2,37 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: ISC
 */
-#include <linux/debugfs.h>
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/uaccess.h>
 #include <linux/udp.h>
+#include <linux/sysctl.h>
+#include <net/net_namespace.h>
 
 #include "sdc.h"
 
 struct sdc_ctx sdc_ctx;
+
+/*
+ * Input String length for tracked interface commands.
+ */
+#define SDC_TRACKED_IF_STR_LEN 64
+
+/*
+ * Input String length for MAC database commands.
+ */
+#define SDC_MACDB_STR_LEN 64
+
+/*
+ * Input String for tracked interface commands.
+ */
+static char sdc_tracked_if_info[SDC_TRACKED_IF_STR_LEN];
+
+/*
+ * Input String for MAC database commands.
+ */
+static char sdc_macdb_info[SDC_MACDB_STR_LEN];
 
 /*
  * Print Ethernet header.
@@ -298,82 +319,207 @@ void sdc_clear_tracked_if(void)
 }
 
 /*
- * Get tracked interface.
+ * sdc_tracked_if_handler
+ *	Sysctl handler for tracked interfaces.
+ *
+ * Read: Display all tracked interfaces
+ * Write: Process commands (add/del/clear)
  */
-static ssize_t sdc_tracked_if_read(struct file *file, char __user *buf,
-				size_t count, loff_t *ppos)
+static int sdc_tracked_if_handler(struct ctl_table *table, int write,
+				  void __user *buffer, size_t *lenp, loff_t *ppos)
 {
 	struct sdc_tracked_if *tif = NULL;
-	char out[SDC_MAX_PRINT_OUTPUT];
-	int len = 0;
+	char *work_str;
+	char *token;
+	int ret;
 	int i;
 
-	for (i = 0; i < SDC_MAX_IF; i++) {
-		tif = sdc_ctx.tif[i];
-		if (tif) {
-			len += scnprintf(out + len, sizeof(out)-len, "%s\n",
-					tif->dev->name);
-		}
-	}
-
-	return simple_read_from_buffer(buf, count, ppos, out, len);
-}
-
-/*
- * Process user command.
- * Format: add/del + interface name, or clear
- */
-static ssize_t sdc_tracked_if_write(struct file *file, const char __user *buf,
-				size_t len, loff_t *ppos)
-{
-	int ret;
-	char kbuf[64];
-	char cmd[8], ifname[IFNAMSIZ];
-
-	if (len >= sizeof(kbuf)) {
-		DEBUG_ERR("Invalid input\n");
-	    	return -EINVAL;
-	}
-
-	ret = copy_from_user(kbuf, buf, len);
+	/*
+	 * Find the string, return an error if not found
+	 */
+	ret = proc_dostring(table, write, buffer, lenp, ppos);
 	if (ret) {
-		DEBUG_ERR("Failed to copy buffer to kernel %d\n", ret);
-		return -EFAULT;
+		return ret;
 	}
 
-	kbuf[len] = '\0';
-	if (sscanf(kbuf, "%7s %15s", cmd, ifname) != 2) {
-		DEBUG_ERR("Failed to parse input params\n");
+	if (!write) {
+		/*
+		 * Handle read operation - display all tracked interfaces
+		 */
+		for (i = 0; i < SDC_MAX_IF; i++) {
+			tif = sdc_ctx.tif[i];
+			if (tif) {
+				DEBUG_INFO("Tracked interface: %s\n", tif->dev->name);
+			}
+		}
+		*lenp = 0;
+		return ret;
+	}
+
+	/*
+	 * Handle write operation - parse and execute command
+	 */
+	DEBUG_INFO("Input String: %s\n", sdc_tracked_if_info);
+
+	work_str = sdc_tracked_if_info;
+	token = strsep(&work_str, " ");
+
+	if (!token) {
+		DEBUG_ERR("Invalid input. Usage: echo 'add <ifname>' or 'del <ifname>' or 'clear' > /proc/sys/net/sdc/tracked_ifaces\n");
+		memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
 		return -EINVAL;
 	}
 
-	if (!strncmp(cmd, "add", 3)) {
-		ret = sdc_add_tracked_if_by_name(ifname);
-		if (ret) {
-			DEBUG_ERR("Failed to track if %s. Err: %d\n", ifname, ret);
-		}
-	} else if (!strncmp(cmd, "del", 3)) {
-		sdc_del_tracked_if_by_name(ifname);
-	} else if (!strncmp(cmd, "clear", 5)) {
+	if (!strncmp(token, "clear", 5)) {
 		sdc_clear_tracked_if();
+		DEBUG_INFO("Cleared all tracked interfaces\n");
+	} else if (!strncmp(token, "add", 3)) {
+		token = strsep(&work_str, " ");
+		if (!token) {
+			DEBUG_ERR("Missing interface name. Usage: echo 'add <ifname>' > /proc/sys/net/sdc/tracked_ifaces\n");
+			memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+			return -EINVAL;
+		}
+
+		ret = sdc_add_tracked_if_by_name(token);
+		if (ret) {
+			DEBUG_ERR("Failed to track interface %s. Error: %d\n", token, ret);
+			memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+			return ret;
+		}
+		DEBUG_INFO("Added interface %s to tracked list\n", token);
+	} else if (!strncmp(token, "del", 3)) {
+		token = strsep(&work_str, " ");
+		if (!token) {
+			DEBUG_ERR("Missing interface name. Usage: echo 'del <ifname>' > /proc/sys/net/sdc/tracked_ifaces\n");
+			memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+			return -EINVAL;
+		}
+
+		sdc_del_tracked_if_by_name(token);
+		DEBUG_INFO("Deleted interface %s from tracked list\n", token);
 	} else {
-		DEBUG_ERR("Unsupported command\n To add an interface \"add <if_name>\"\n"
-				"To remove an interface \"del <if_name>\"\n"
-				"To remove all the interfaces \"clear\"\n"
-		      );
-		ret = -EINVAL;
+		DEBUG_ERR("Invalid command '%s'. Usage: echo 'add <ifname>' or 'del <ifname>' or 'clear' > /proc/sys/net/sdc/tracked_ifaces\n", token);
+		memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+		return -EINVAL;
 	}
 
-	return len;
+	memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+	return ret;
 }
 
 /*
- * interface operator
+ * sdc_macdb_handler
+ *	Sysctl handler for MAC database control.
+ *
+ * Read: Display all MAC addresses with their states
+ * Write: Process commands (clear/del)
  */
-static const struct file_operations sdc_tracked_if_fops = {
-	.owner = THIS_MODULE,
-	.read = sdc_tracked_if_read,
-	.write = sdc_tracked_if_write,
+static int sdc_macdb_handler(struct ctl_table *table, int write,
+			      void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct sdc_macdb_ctx *ctx = &sdc_ctx.macdb_ctx;
+	struct sdc_macdb_entry *entry;
+	char *work_str;
+	char *token;
+	uint8_t mac[ETH_ALEN];
+	int bkt;
+	int count = 0;
+	int ret;
+
+	/*
+	 * Find the string, return an error if not found
+	 */
+	ret = proc_dostring(table, write, buffer, lenp, ppos);
+	if (ret) {
+		return ret;
+	}
+
+	if (!write) {
+		/*
+		 * Handle read operation - display all MAC entries
+		 */
+		spin_lock_bh(&sdc_ctx.lock);
+		hash_for_each(ctx->htable, bkt, entry, hnode) {
+			DEBUG_INFO("MAC: %pM  State: %s\n",
+					entry->mac,
+					entry->state == SDC_MACDB_MAC_STATE_INPROGRESS ?
+					"INPROGRESS" : "COLLECTED");
+			count++;
+		}
+		spin_unlock_bh(&sdc_ctx.lock);
+		DEBUG_INFO("Total MAC entries: %d\n", count);
+		*lenp = 0;
+		return ret;
+	}
+
+	/*
+	 * Handle write operation - parse and execute command
+	 */
+	DEBUG_INFO("Input String: %s\n", sdc_macdb_info);
+
+	work_str = sdc_macdb_info;
+	token = strsep(&work_str, " ");
+
+	if (!token) {
+		DEBUG_ERR("Invalid input. Usage: echo 'clear' or 'del <MAC>' > /proc/sys/net/sdc/macdb\n");
+		memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
+		return -EINVAL;
+	}
+
+	if (!strncmp(token, "clear", 5)) {
+		sdc_macdb_clear_collected(ctx);
+		DEBUG_INFO("Cleared all COLLECTED MAC entries\n");
+	} else if (!strncmp(token, "del", 3)) {
+		token = strsep(&work_str, " ");
+		if (!token) {
+			DEBUG_ERR("Missing MAC address. Usage: echo 'del <MAC>' > /proc/sys/net/sdc/macdb\n");
+			memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
+			return -EINVAL;
+		}
+
+		if (!mac_pton(token, mac)) {
+			DEBUG_ERR("Invalid MAC address format: %s. Usage: echo 'del <MAC>' > /proc/sys/net/sdc/macdb\n", token);
+			memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
+			return -EINVAL;
+		}
+
+		ret = sdc_macdb_del_by_mac(ctx, mac);
+		if (ret) {
+			DEBUG_ERR("Failed to delete MAC %pM. Error: %d\n", mac, ret);
+			memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
+			return ret;
+		}
+		DEBUG_INFO("Deleted MAC %pM from database\n", mac);
+	} else {
+		DEBUG_ERR("Invalid command '%s'. Usage: echo 'clear' or 'del <MAC>' > /proc/sys/net/sdc/macdb\n", token);
+		memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
+		return -EINVAL;
+	}
+
+	memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
+	return ret;
+}
+
+/*
+ * Sysctl table for SDC
+ */
+static struct ctl_table sdc_table[] = {
+	{
+		.procname	= "tracked_ifaces",
+		.data		= &sdc_tracked_if_info,
+		.maxlen		= sizeof(char) * SDC_TRACKED_IF_STR_LEN,
+		.mode		= 0644,
+		.proc_handler	= sdc_tracked_if_handler,
+	},
+	{
+		.procname	= "macdb",
+		.data		= &sdc_macdb_info,
+		.maxlen		= sizeof(char) * SDC_MACDB_STR_LEN,
+		.mode		= 0644,
+		.proc_handler	= sdc_macdb_handler,
+	},
+	{ }
 };
 
 /*
@@ -384,25 +530,18 @@ static int __init sdc_init(void)
 	spin_lock_init(&sdc_ctx.lock);
 	sdc_ctx.num_devs = 0;
 
-	sdc_ctx.dir = debugfs_create_dir("sdc", NULL);
-	if (!sdc_ctx.dir) {
-		DEBUG_ERR("Failed to create debugfs dir for SDC\n");
-		return -ENOMEM;
-	}
-
-	sdc_ctx.tracked_if_file = debugfs_create_file("tracked_ifaces",
-							S_IRUSR | S_IWUSR,
-							sdc_ctx.dir, NULL,
-							&sdc_tracked_if_fops);
-	if (!sdc_ctx.tracked_if_file) {
-		DEBUG_ERR("Failed to create the debugfs file for handling interfaces ctrl\n");
-		debugfs_remove_recursive(sdc_ctx.dir);
+	/*
+	 * Register sysctl table at /proc/sys/net/sdc/
+	 */
+	sdc_ctx.sysctl_header = register_sysctl("net/sdc", sdc_table);
+	if (!sdc_ctx.sysctl_header) {
+		DEBUG_ERR("Failed to register sysctl table for SDC\n");
 		return -ENOMEM;
 	}
 
 	if (sdc_telemetry_init(&sdc_ctx.tele_ctx)) {
 		DEBUG_ERR("Failed to initialize telemetry context\n");
-		debugfs_remove_recursive(sdc_ctx.dir);
+		unregister_sysctl_table(sdc_ctx.sysctl_header);
 		return -ENOMEM;
 	}
 
@@ -416,8 +555,14 @@ static int __init sdc_init(void)
  */
 static void __exit sdc_exit(void)
 {
-	debugfs_remove_recursive(sdc_ctx.dir);
 	struct sdc_tracked_if *tif;
+
+	/*
+	 * Unregister sysctl table
+	 */
+	if (sdc_ctx.sysctl_header) {
+		unregister_sysctl_table(sdc_ctx.sysctl_header);
+	}
 
 	for (int i = 0; i < SDC_MAX_IF; i++) {
 		tif = sdc_ctx.tif[i];
