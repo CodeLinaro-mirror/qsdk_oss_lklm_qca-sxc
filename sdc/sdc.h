@@ -50,8 +50,7 @@ struct sdc_tracked_if {
  */
 struct sdc_ctx {
 	struct sdc_tracked_if *tif[SDC_MAX_IF];		/** list of tracked interface*/
-	struct dentry *dir;				/** Debug entry directory*/
-	struct dentry *tracked_if_file;			/** Tracked interface */
+	struct ctl_table_header *sysctl_header;		/** Sysctl table header */
 	spinlock_t lock;				/** global lock for SDC context.*/
 	uint8_t num_devs;				/** Number of devices.*/
 	struct sdc_macdb_ctx macdb_ctx;			/** MAC DB context*/

@@ -125,6 +125,71 @@ void sdc_macdb_init(struct sdc_macdb_ctx *ctx)
 }
 
 /*
+ * sdc_macdb_clear_collected
+ *	Clear all COLLECTED MAC entries from the database.
+ *
+ * Only removes entries that have completed data collection (no active timers/buffers).
+ * INPROGRESS entries are left untouched to avoid race conditions with active timers.
+ */
+void sdc_macdb_clear_collected(struct sdc_macdb_ctx *ctx)
+{
+	struct sdc_macdb_entry *entry;
+	struct hlist_node *tmp;
+	int bkt;
+
+	spin_lock_bh(&sdc_ctx.lock);
+
+	hash_for_each_safe(ctx->htable, bkt, tmp, entry, hnode) {
+		if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
+			hash_del(&entry->hnode);
+			sdc_macdb_deref(ctx, entry);
+		}
+	}
+
+	spin_unlock_bh(&sdc_ctx.lock);
+	DEBUG_INFO("Cleared all COLLECTED MAC entries\n");
+}
+
+/*
+ * sdc_macdb_del_by_mac
+ *	Delete a specific MAC entry by address.
+ *
+ * Only deletes entries in COLLECTED state to avoid race conditions.
+ * Returns 0 on success, -ENOENT if not found, -EBUSY if INPROGRESS.
+ */
+int sdc_macdb_del_by_mac(struct sdc_macdb_ctx *ctx, const uint8_t *mac)
+{
+	struct sdc_macdb_entry *entry;
+	unsigned long key = sdc_macdb_hash(mac);
+	int ret = -ENOENT;
+
+	spin_lock_bh(&sdc_ctx.lock);
+
+	hash_for_each_possible(ctx->htable, entry, hnode, key) {
+		if (ether_addr_equal(entry->mac, mac)) {
+			if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
+				hash_del(&entry->hnode);
+				sdc_macdb_deref(ctx, entry);
+				ret = 0;
+				DEBUG_INFO("Deleted MAC entry %pM\n", mac);
+			} else {
+				ret = -EBUSY;
+				DEBUG_WARN("MAC address %pM is INPROGRESS, cannot delete\n", mac);
+			}
+			break;
+		}
+	}
+
+	spin_unlock_bh(&sdc_ctx.lock);
+
+	if (ret == -ENOENT) {
+		DEBUG_WARN("MAC address %pM not found in database\n", mac);
+	}
+
+	return ret;
+}
+
+/*
  * MAC DB de-initialization
  */
 void sdc_macdb_deinit(struct sdc_macdb_ctx *ctx)
