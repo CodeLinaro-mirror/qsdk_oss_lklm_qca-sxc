@@ -50,4 +50,6 @@ void sdc_macdb_deref(struct sdc_macdb_ctx *ctx, struct sdc_macdb_entry *entry);
 struct sdc_macdb_entry *sdc_macdb_get_or_create(struct sdc_macdb_ctx *ctx, const uint8_t *mac);
 void sdc_macdb_init(struct sdc_macdb_ctx *ctx);
 void sdc_macdb_deinit(struct sdc_macdb_ctx *ctx);
+void sdc_macdb_clear_collected(struct sdc_macdb_ctx *ctx);
+int sdc_macdb_del_by_mac(struct sdc_macdb_ctx *ctx, const uint8_t *mac);
 #endif
