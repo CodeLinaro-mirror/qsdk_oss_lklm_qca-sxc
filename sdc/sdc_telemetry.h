@@ -76,7 +76,48 @@ typedef enum {
 	SDC_TELEMETRY_TYPE_DHCP,
 	SDC_TELEMETRY_TYPE_DNS,
 	SDC_TELEMETRY_TYPE_MDNS,
+	SDC_TELEMETRY_TYPE_SSDP,
+	SDC_TELEMETRY_TYPE_TLS,
+	SDC_TELEMETRY_TYPE_STATS,
 } sdc_telemetry_type_t;
+
+/*
+ * sdc_telemetry_stats_val
+ *	Per-device counters that cannot be derived from raw TLV counts alone —
+ *	either because data comes from the egress hook (offer/ack/nak/responses)
+ *	or a true total is needed beyond the stored TLV cap (tls_ch_count).
+ *	Counters derivable by counting TLVs (query_count, request_count etc.)
+ *	are intentionally omitted — userspace counts TLVs directly.
+ */
+struct sdc_telemetry_stats_val {
+	uint8_t  dhcp_discover_count;
+	uint8_t  dhcp_offer_count;
+	uint8_t  dhcp_ack_count;
+	uint8_t  dhcp_nak_count;
+	uint8_t  drop_dhcp;
+	uint16_t dns_response_count;
+	uint16_t dns_nxdomain_count;
+	uint16_t dns_servfail_count;
+	uint8_t  drop_dns;
+	uint8_t  drop_mdns;
+	uint16_t ssdp_pkt_count;
+	uint8_t  drop_ssdp;
+	uint8_t  tls_ch_count;
+	uint8_t  drop_tls;
+	uint16_t quic_initial_count;
+	uint8_t  quic_version_bitmap;
+	uint8_t  drop_quic;
+} __packed;
+
+/*
+ * sdc_telemetry_ssdp_val
+ *	SSDP TLV value — one per unique USN string observed from the device.
+ *	usn is a variable-length string immediately following the struct.
+ */
+struct sdc_telemetry_ssdp_val {
+	uint8_t usn_len;
+	uint8_t usn[0];
+} __packed;
 
 struct sdc_telemetry_ctx {
 	/*
@@ -101,6 +142,6 @@ struct sdc_telemetry_ctx {
 
 extern int sdc_telemetry_init(struct sdc_telemetry_ctx *ctx);
 extern void sdc_telemetry_deinit(struct sdc_telemetry_ctx *ctx);
-extern bool sdc_telemetry_add_tlv(struct sdc_telemetry_buf *buf, struct sdc_telemetry_tlv *tlv);
+extern bool sdc_telemetry_add_tlv(struct sdc_telemetry_buf *buf, struct sdc_telemetry_tlv *tlv, uint16_t max_len);
 extern bool sdc_telemetry_enqueue(struct sdc_telemetry_ctx *ctx, struct sdc_telemetry_buf *buf);
 #endif
