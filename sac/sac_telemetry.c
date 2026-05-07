@@ -14,7 +14,7 @@
 static bool telemetry_write_en;
 
 /*
- * No of outstanding DNS response in telemetry queue
+ * Number of outstanding DNS responses in telemetry queue
  */
 static uint16_t count;
 
@@ -33,11 +33,20 @@ bool sac_telemetry_send_data(struct sac_ctx *ctx, uint8_t *data, uint32_t data_l
 		return false;
 	}
 
+	if (!ctx->mmap_buf ||
+	    (ctx->mmap_offset + data_len) > ctx->mmap_size) {
+		DEBUG_ERROR("Invalid mmap state: offset=%u len=%u size=%u\n",
+			    ctx->mmap_offset, data_len, ctx->mmap_size);
+		return false;
+	}
+
 	/*
 	 * Copy data in telemetry buffer and notify.
 	 */
 	memcpy((ctx->mmap_buf + ctx->mmap_offset), data, data_len);
-	mmap_telemetry_notify(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SAC, ctx->mmap_offset, data_len);
+	mmap_telemetry_notify(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC,
+			      MMAP_TELEMETRY_MEM_TYPE_SAC,
+			      ctx->mmap_offset, data_len);
 
 	/*
 	 * Prevent sending DNS response if we have reached the limit.
@@ -47,13 +56,13 @@ bool sac_telemetry_send_data(struct sac_ctx *ctx, uint8_t *data, uint32_t data_l
 		atomic64_inc(&ctx->stats.dns_tx_limit_reached);
 	}
 
-	DEBUG_TRACE("DNS response sent of len: %d, outstanding count: %d \n", data_len, count);
+	DEBUG_TRACE("Telemetry frame sent: len=%u outstanding=%u\n", data_len, count);
 	return true;
 }
 
 /*
  * sac_telemetry_recv_cb()
- *	SAC notifier callback function to recieve data from user space.
+ *	SAC notifier callback function to receive data from user space.
  */
 static int sac_telemetry_recv_cb(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -77,7 +86,8 @@ static int sac_telemetry_recv_cb(struct notifier_block *nb, unsigned long action
 
 	case SAC_TELEMETRY_MSG_TYPE_RESET:
 		telemetry_write_en = true;
-		count--;
+		if (count > 0)
+			count--;
 		atomic64_inc(&ctx->stats.dns_rx_ack);
 		break;
 
@@ -105,10 +115,12 @@ int sac_telemetry_init(struct sac_ctx *ctx)
 	/*
 	 * Register SAC notifier and allocate memory.
 	 */
-	mmap_telemetry_register_notifier(&sac_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SAC);
+	mmap_telemetry_register_notifier(&sac_notifier,
+					 MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC,
+					 MMAP_TELEMETRY_MEM_TYPE_SAC);
 	ctx->mmap_buf = mmap_telemetry_alloc_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC,
-						MMAP_TELEMETRY_MEM_TYPE_SAC,
-						SAC_TELEMETRY_BUF_SZ , false);
+							MMAP_TELEMETRY_MEM_TYPE_SAC,
+							SAC_TELEMETRY_BUF_SZ, false);
 	if (!ctx->mmap_buf) {
 		DEBUG_ERROR("Unable to allocate memory for mmap telemetry\n");
 		return -ENOMEM;
@@ -125,14 +137,16 @@ int sac_telemetry_init(struct sac_ctx *ctx)
 
 /*
  * sac_telemetry_deinit()
- *	Uninitialize telemetry for SAC driver.
+ *	Deinitialize telemetry for SAC driver.
  */
 void sac_telemetry_deinit(struct sac_ctx *ctx)
 {
 	/*
 	 * Unregister SAC notifier and free memory.
 	 */
-	mmap_telemetry_unregister_notifier(&sac_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SAC);
+	mmap_telemetry_unregister_notifier(&sac_notifier,
+					   MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC,
+					   MMAP_TELEMETRY_MEM_TYPE_SAC);
 	mmap_telemetry_free_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SAC);
 	telemetry_write_en = false;
 	ctx->mmap_buf = NULL;

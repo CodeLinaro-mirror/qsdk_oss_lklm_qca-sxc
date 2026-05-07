@@ -16,16 +16,16 @@
 #define SAC_MAX_IFACE		2
 
 #define DEBUG_ERROR(fmt, ...) \
-        pr_err("[ERROR][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+	pr_err("[ERROR][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
 #define DEBUG_WARN(fmt, ...) \
-        pr_warn("[WARN ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+	pr_warn("[WARN ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
 #define DEBUG_INFO(fmt, ...) \
-        pr_info("[INFO ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+	pr_info("[INFO ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
 #define DEBUG_TRACE(fmt, ...) \
-        pr_debug("[TRACE ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+	pr_debug("[TRACE][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 
 /*
  * sac_tracked_iface
@@ -41,16 +41,17 @@ struct sac_tracked_iface {
  *	Interface configuration data
  */
 struct sac_iface_data {
-	uint8_t count;			/* No of interface */
+	uint8_t count;			/* Number of interfaces */
 	char name[SAC_MAX_IFACE][SAC_IFACE_NAME_MAX_SIZE];
-					/* Name of the interfaces */
+						/* Name of the interfaces */
 };
 
 /*
  * sac_stats
  *	SAC driver stats
  *
- * After adding a new member here, make sure to update the sac_stats_string.
+ * After adding a new member here, make sure to update the sac_stats_string
+ * array in sac.c - the two arrays must stay in sync.
  */
 struct sac_stats {
 	atomic64_t sac_enable;			/* SAC driver enable status */
@@ -66,11 +67,20 @@ struct sac_stats {
 	atomic64_t dns_no_valid_ip6;		/* No valid IPv6 address extracted */
 	atomic64_t dns_tx_success;		/* Success in sending DNS response to telemetry */
 	atomic64_t dns_tx_fail;			/* Failure in sending DNS response to telemetry */
-	atomic64_t dns_tx_limit_reached;	/* Reached max no of outstanding DNS response */
+	atomic64_t dns_tx_limit_reached;	/* Reached max outstanding DNS responses */
 	atomic64_t dns_rx_ack;			/* Ack received from user space */
-	atomic64_t dns_write_dis;		/* DNS response send is disabled */
+	atomic64_t dns_write_dis;		/* Response send disabled (telemetry full) */
 	atomic64_t dns_unsupp_ans_type;		/* Unsupported DNS answer type */
 	atomic64_t dns_ans_noip;		/* No IP address in DNS response */
+
+	atomic64_t sni_tcp443_seen;		/* TCP/443 packets examined */
+	atomic64_t sni_parse_attempts;		/* ClientHello parse attempts */
+	atomic64_t sni_found;			/* SNI successfully extracted */
+	atomic64_t sni_parse_fail;		/* Parse errors or non-TLS payload */
+	atomic64_t sni_giveup;			/* Flows that hit max attempt limit */
+	atomic64_t sni_flow_cache_full;		/* Flow entry alloc failed */
+	atomic64_t sni_enqueue_ok;		/* SNI frames written to mmap */
+	atomic64_t sni_enqueue_fail;		/* SNI frames dropped */
 };
 
 /*
@@ -81,17 +91,20 @@ struct sac_ctx {
 	struct sac_tracked_iface *tif[SAC_MAX_IFACE];
 					/* Array of tracked interface */
 	struct dentry *dir;		/* Parent debugfs entry */
-	uint8_t num_devs;		/* No of interface */
+	uint8_t num_devs;		/* Number of interfaces */
 	uint16_t mmap_size;		/* Memory mapped buffer size */
 	uint32_t mmap_offset;		/* Memory mapped buffer offset */
-	void* mmap_buf;			/* Memory mapped buffer pointer */
+	void *mmap_buf;			/* Memory mapped buffer pointer */
 	bool enable;			/* Global enable flag for SAC driver */
 	spinlock_t lock;		/* Global lock for SAC context.*/
 	struct sac_stats stats;		/* Driver stats */
+
+	bool sni_enable;		/* SNI extraction enabled */
+	uint8_t sni_max_attempts;	/* Max ClientHello parse tries per flow */
 };
 
 void sac_enable(void);
 void sac_disable(void);
 void sac_handle_iface_config(struct sac_iface_data *data);
 
-#endif
+#endif /* SAC_H */

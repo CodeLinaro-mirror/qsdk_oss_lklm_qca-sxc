@@ -30,6 +30,14 @@ static char *sac_stats_string[] = {
 	"dns_write_dis",
 	"dns_unsupp_ans_type",
 	"dns_ans_noip",
+	"sni_tcp443_seen",
+	"sni_parse_attempts",
+	"sni_found",
+	"sni_parse_fail",
+	"sni_giveup",
+	"sni_flow_cache_full",
+	"sni_enqueue_ok",
+	"sni_enqueue_fail",
 };
 
 /*
@@ -99,9 +107,9 @@ static void __maybe_unused sac_print_eth_header(const struct ethhdr *eth)
 	}
 
 	DEBUG_INFO("Ethernet Header:\n");
-	DEBUG_INFO("  Destination MAC: %pM\n", eth->h_dest);
-	DEBUG_INFO("  Source MAC     : %pM\n", eth->h_source);
-	DEBUG_INFO("  Protocol       : 0x%04x\n", ntohs(eth->h_proto));
+	DEBUG_INFO("  Destination MAC: %pM\n", eth->h_dest);
+	DEBUG_INFO("  Source MAC     : %pM\n", eth->h_source);
+	DEBUG_INFO("  Protocol       : 0x%04x\n", ntohs(eth->h_proto));
 }
 
 /*
@@ -140,17 +148,21 @@ static void __maybe_unused sac_print_udp_header(const struct udphdr *udph)
 }
 
 /*
- * sac_print_udp_header()
- *	Print udp header.
+ * sac_nf_ingress_hook()
+ *	Netfilter ingress hook for DNS extraction.
  */
 static unsigned int sac_nf_ingress_hook(void *priv, struct sk_buff *skb,
 					const struct nf_hook_state *state)
 {
-	uint16_t sport, dport, udp_len;
 	uint8_t ipv4_hdr_sz;
+	uint16_t sport, dport, udp_len;
 	struct ethhdr *eh;
 	struct udphdr *uh;
-	struct iphdr *ih;
+	struct iphdr  *ih;
+
+	if (!READ_ONCE(sac_ctx_g.enable)) {
+		return NF_ACCEPT;
+	}
 
 	/*
 	 * TODO: Check if we need to handle v6, or vlan or pppoe here.
@@ -166,48 +178,41 @@ static unsigned int sac_nf_ingress_hook(void *priv, struct sk_buff *skb,
 	}
 
 	if (!pskb_may_pull(skb, sizeof(struct iphdr))) {
-		DEBUG_ERROR("Cant pull ip header\n");
+		DEBUG_ERROR("Can't pull ip header\n");
 		return NF_ACCEPT;
 	}
 
-	/*
-	 * TODO: Check if TCP + DNS is a real usecase.
-	 * All the captures only show UDP + DNS but RFC doesnt mandate it.
-	 */
 	ih = (struct iphdr *)(skb->data);
-	if (ih->protocol != IPPROTO_UDP) {
-		return NF_ACCEPT;
-	}
-
-	/*
-	 * IP header length is in 32 bit words.
-	 */
 	ipv4_hdr_sz = ih->ihl * 4;
-	if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct udphdr))) {
-		DEBUG_ERROR("Cant pull udp header\n");
+
+	if (ih->ihl < 5) {
 		return NF_ACCEPT;
 	}
 
-	uh = (struct udphdr *)(skb->data + ipv4_hdr_sz);
-	udp_len =  ntohs(uh->len);
-
 	/*
-	 * Check if can access l4 payload.
+	 * TODO: Check if TCP + DNS is a real use case.
+	 * Captures mostly show UDP + DNS, but RFC doesn't mandate UDP only.
 	 */
-	if (!pskb_may_pull(skb, ipv4_hdr_sz + udp_len)) {
-		DEBUG_ERROR("Cant pull udp payload\n");
-		return NF_ACCEPT;
-	}
+	if (ih->protocol == IPPROTO_UDP) {
+		if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct udphdr))) {
+			DEBUG_ERROR("Can't pull udp header\n");
+			return NF_ACCEPT;
+		}
 
-	sport = ntohs(uh->source);
-	dport = ntohs(uh->dest);
+		uh = (struct udphdr *)(skb->data + ipv4_hdr_sz);
+		udp_len = ntohs(uh->len);
 
-	/*
-	 * Check for DNS port.
-	 */
-	if (sport == SAC_DNS_SPORT || dport == SAC_DNS_DPORT) {
-		sac_feature_extract_dns(&sac_ctx_g, uh, false);
-		return NF_ACCEPT;
+		if (!pskb_may_pull(skb, ipv4_hdr_sz + udp_len)) {
+			DEBUG_ERROR("Can't pull udp payload\n");
+			return NF_ACCEPT;
+		}
+
+		sport = ntohs(uh->source);
+		dport = ntohs(uh->dest);
+
+		if (sport == SAC_DNS_SPORT || dport == SAC_DNS_DPORT) {
+			sac_feature_extract_dns(&sac_ctx_g, uh, false);
+		}
 	}
 
 	return NF_ACCEPT;
@@ -215,14 +220,14 @@ static unsigned int sac_nf_ingress_hook(void *priv, struct sk_buff *skb,
 
 /*
  * sac_register_nf_hook()
- *	Regsiter netfilter hook for the netdeivce.
+ *	Register netfilter hook for the netdevice.
  */
 static int sac_register_nf_hook(struct net_device *dev, struct sac_ctx *ctx)
 {
 	struct sac_tracked_iface *tif = NULL;
 	struct nf_hook_ops *ops = NULL;
 	bool status = false;
-	int idx  = 0;
+	int idx = 0;
 
 	tif = kzalloc(sizeof(struct sac_tracked_iface), GFP_KERNEL);
 	if (!tif) {
@@ -241,7 +246,7 @@ static int sac_register_nf_hook(struct net_device *dev, struct sac_ctx *ctx)
 	ops->hooknum = NF_NETDEV_INGRESS;
 
 	/*
-	 * TODO:Confirm if this priority work for all the cases with
+	 * TODO: Confirm if this priority works for all cases with
 	 * qdisc folks.
 	 */
 	ops->priority = NF_IP_PRI_FIRST;
@@ -338,32 +343,36 @@ done:
  */
 static void sac_del_tracked_iface(struct sac_ctx *ctx)
 {
-	struct sac_tracked_iface *tif_to_remove[SAC_MAX_IFACE];
-	int idx, count = 0;
+	struct sac_tracked_iface *tif0, *tif1;
+
+	BUILD_BUG_ON(SAC_MAX_IFACE != 2);
 
 	/*
-	 * Find all interfaces to be removed.
+	 * Snapshot both interface pointers under lock then clear the slots.
 	 */
 	spin_lock_bh(&ctx->lock);
-	for (idx = 0; idx < SAC_MAX_IFACE; idx++) {
-		if (ctx->tif[idx]) {
-			tif_to_remove[count++] = ctx->tif[idx];
-			ctx->tif[idx] = NULL;
-		}
-	}
-
+	tif0 = ctx->tif[0];
+	tif1 = ctx->tif[1];
+	ctx->tif[0] = NULL;
+	ctx->tif[1] = NULL;
 	ctx->num_devs = 0;
 	spin_unlock_bh(&ctx->lock);
 
 	/*
 	 * Unregister the hook for the interfaces.
 	 */
-	for (idx = 0; idx < count; idx++) {
-		struct sac_tracked_iface *tif = tif_to_remove[idx];
-		DEBUG_INFO("Removing dev %s from tracked list\n", tif->dev->name);
-		nf_unregister_net_hook(&init_net, &tif->nf_hook);
-		dev_put(tif->dev);
-		kfree(tif);
+	if (tif0) {
+		DEBUG_INFO("Removing dev %s from tracked list\n", tif0->dev->name);
+		nf_unregister_net_hook(&init_net, &tif0->nf_hook);
+		dev_put(tif0->dev);
+		kfree(tif0);
+	}
+
+	if (tif1) {
+		DEBUG_INFO("Removing dev %s from tracked list\n", tif1->dev->name);
+		nf_unregister_net_hook(&init_net, &tif1->nf_hook);
+		dev_put(tif1->dev);
+		kfree(tif1);
 	}
 }
 
@@ -377,17 +386,17 @@ void sac_handle_iface_config(struct sac_iface_data *iface)
 	char *name;
 
 	if (iface->count > SAC_MAX_IFACE) {
-		DEBUG_WARN("SAC: Received unsupported no of interfaces %d\n", iface->count);
+		DEBUG_WARN("SAC: Received unsupported number of interfaces %d\n", iface->count);
 		return;
 	}
 
 	atomic64_inc(&ctx->stats.iface_cfg_rx);
-	if (!ctx->enable) {
+	if (!READ_ONCE(ctx->enable)) {
 		DEBUG_WARN("SAC is not enabled\n");
 		return;
 	}
 
-	for (int count=0; count < iface->count; count++) {
+	for (int count = 0; count < iface->count; count++) {
 		name = iface->name[count];
 		if (sac_add_tracked_iface(name)) {
 			DEBUG_ERROR("SAC: failed to enable tracking for: %s\n", name);
@@ -406,7 +415,7 @@ void sac_disable(void)
 	struct sac_ctx *ctx = &sac_ctx_g;
 
 	spin_lock_bh(&ctx->lock);
-	sac_ctx_g.enable = false;
+	WRITE_ONCE(ctx->enable, false);
 	atomic64_set(&ctx->stats.sac_enable, 0);
 	atomic64_inc(&ctx->stats.disable_count);
 	spin_unlock_bh(&ctx->lock);
@@ -428,7 +437,7 @@ void sac_enable(void)
 	struct sac_ctx *ctx = &sac_ctx_g;
 
 	spin_lock_bh(&ctx->lock);
-	ctx->enable = true;
+	WRITE_ONCE(ctx->enable, true);
 
 	atomic64_set(&ctx->stats.sac_enable, 1);
 	atomic64_inc(&ctx->stats.enable_count);
@@ -448,6 +457,11 @@ static int __init sac_init(void)
 	spin_lock_init(&ctx->lock);
 	ctx->enable = false;
 	ctx->num_devs = 0;
+	ctx->sni_enable = false;
+	ctx->sni_max_attempts = SAC_FEATURE_SNI_DEFAULT_MAX_ATTEMPTS;
+
+	BUILD_BUG_ON(ARRAY_SIZE(sac_stats_string) !=
+		     sizeof(struct sac_stats) / sizeof(atomic64_t));
 
 	/*
 	 * Create debugfs entry.
@@ -461,7 +475,8 @@ static int __init sac_init(void)
 	/*
 	 * Add stats file.
 	 */
-	if (!debugfs_create_file("stats", S_IRUGO, ctx->dir, ctx, &sac_stats_ops)) {
+	if (!debugfs_create_file("stats", S_IRUGO, ctx->dir, ctx,
+				 &sac_stats_ops)) {
 		DEBUG_ERROR("Failed to create sac stats file\n");
 		debugfs_remove_recursive(ctx->dir);
 		return -ENOMEM;
@@ -469,6 +484,13 @@ static int __init sac_init(void)
 
 	if (sac_telemetry_init(ctx)) {
 		DEBUG_ERROR("Failed to initialize telemetry context\n");
+		debugfs_remove_recursive(ctx->dir);
+		return -ENOMEM;
+	}
+
+	if (sac_feature_sni_init(&sac_feature_sni_ctx_g, ctx->dir)) {
+		DEBUG_ERROR("Failed to initialize SNI context\n");
+		sac_telemetry_deinit(ctx);
 		debugfs_remove_recursive(ctx->dir);
 		return -ENOMEM;
 	}
@@ -485,7 +507,11 @@ static void __exit sac_exit(void)
 {
 	debugfs_remove_recursive(sac_ctx_g.dir);
 
+	/*
+	 * Unregister interface NF hooks.
+	 */
 	sac_disable();
+	sac_feature_sni_deinit(&sac_feature_sni_ctx_g);
 	sac_telemetry_deinit(&sac_ctx_g);
 	DEBUG_INFO("SAC Module unloaded %s\n", SAC_BUILD_ID);
 }
