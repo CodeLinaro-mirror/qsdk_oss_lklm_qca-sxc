@@ -101,7 +101,7 @@ static struct miscdevice sdc_telemetry_miscdev = {
 	.mode = 0666,
 };
 
-bool sdc_telemetry_add_tlv(struct sdc_telemetry_buf *buf, struct sdc_telemetry_tlv *tlv)
+bool sdc_telemetry_add_tlv(struct sdc_telemetry_buf *buf, struct sdc_telemetry_tlv *tlv, uint16_t max_len)
 {
 	uint16_t tlv_payload_sz;
 	if (!buf || !tlv) {
@@ -112,7 +112,7 @@ bool sdc_telemetry_add_tlv(struct sdc_telemetry_buf *buf, struct sdc_telemetry_t
 	 * CHeck if we have space to add the buffer.
 	 * Can handle the re-alloc here. But mostly not needed.
 	 */
-	if (buf->len + tlv->len > SDC_TELEMETRY_BUF_SZ) {
+	if (buf->len + tlv->len > max_len) {
 	       return false;
 	}
 

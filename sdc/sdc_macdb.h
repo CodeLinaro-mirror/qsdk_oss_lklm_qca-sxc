@@ -10,7 +10,7 @@
  */
 #define SDC_MACDB_BUF_SZ 4096
 #define SDC_MACDB_HASH_BITS 10
-#define SDC_MACDB_TIMER_TIMEOUT (10 * 1000)
+#define SDC_MACDB_TIMER_TIMEOUT_SECS 10
 
 struct sdc_ctx;
 
@@ -36,6 +36,28 @@ struct sdc_macdb_entry {
 
 	refcount_t ref;			/* Reference count for entry*/
 	struct timer_list timer;	/* Timer to control time out for collecting data.*/
+
+	/* Per-device packet counters — incremented lock-free from ingress and egress hooks.
+	 * Only counters not derivable from raw TLV counts are tracked here. */
+	atomic_t dhcp_discover_count;
+	atomic_t dhcp_offer_count;
+	atomic_t dhcp_ack_count;
+	atomic_t dhcp_nak_count;
+	atomic_t dns_response_count;
+	atomic_t dns_nxdomain_count;
+	atomic_t dns_servfail_count;
+	atomic_t ssdp_pkt_count;
+	atomic_t tls_ch_count;
+	atomic_t quic_initial_count;
+	atomic_t quic_version_bitmap;	/* SDC_QUIC_VERSION_BIT_* OR'd in as versions are seen. */
+
+	/* Per-type TLV drop counters — incremented when buffer full for each protocol. */
+	atomic_t drop_dhcp;
+	atomic_t drop_dns;
+	atomic_t drop_mdns;
+	atomic_t drop_ssdp;
+	atomic_t drop_tls;
+	atomic_t drop_quic;
 };
 
 /*
@@ -47,6 +69,7 @@ struct sdc_macdb_ctx {
 };
 
 void sdc_macdb_deref(struct sdc_macdb_ctx *ctx, struct sdc_macdb_entry *entry);
+struct sdc_macdb_entry *sdc_macdb_get(struct sdc_macdb_ctx *ctx, const uint8_t *mac);
 struct sdc_macdb_entry *sdc_macdb_get_or_create(struct sdc_macdb_ctx *ctx, const uint8_t *mac);
 void sdc_macdb_init(struct sdc_macdb_ctx *ctx);
 void sdc_macdb_deinit(struct sdc_macdb_ctx *ctx);

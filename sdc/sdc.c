@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/uaccess.h>
+#include <linux/tcp.h>
 #include <linux/udp.h>
 #include <linux/sysctl.h>
 #include <net/net_namespace.h>
@@ -86,95 +87,181 @@ static void __maybe_unused sdc_print_udp_header(const struct udphdr *udph)
 }
 
 /*
+ * sdc_parse_eth_ip
+ *	Parse and validate Ethernet + IPv4 headers from skb.
+ *	Returns false if packet should be skipped (non-IPv4, pull failure).
+ */
+static bool sdc_parse_eth_ip(struct sk_buff *skb, struct ethhdr **eh,
+			      struct iphdr **ih, uint8_t *ipv4_hdr_sz)
+{
+	*eh = (struct ethhdr *)eth_hdr(skb);
+	if (!*eh || (*eh)->h_proto != htons(ETH_P_IP))
+		return false;
+
+	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
+		return false;
+
+	*ih = (struct iphdr *)(skb->data);
+	*ipv4_hdr_sz = (*ih)->ihl * 4;
+	return true;
+}
+
+/*
+ * sdc_parse_udp
+ *	Parse UDP header and fill pkt_info with L4 payload pointer and length.
+ *	smac is the MAC address to associate with this packet (source or dest
+ *	depending on direction — callers supply the right one).
+ *	Returns false if payload cannot be pulled.
+ */
+static bool sdc_parse_udp(struct sk_buff *skb, struct iphdr *ih,
+			   uint8_t ipv4_hdr_sz, uint8_t *smac,
+			   struct sdc_features_ext_pkt_info *info,
+			   uint16_t *sport, uint16_t *dport)
+{
+	struct udphdr *uh;
+	uint16_t udp_len;
+
+	if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct udphdr))) {
+		DEBUG_ERR("cant pull udp\n");
+		return false;
+	}
+
+	uh      = (struct udphdr *)(skb->data + ipv4_hdr_sz);
+	udp_len = ntohs(uh->len);
+
+	if (!pskb_may_pull(skb, ipv4_hdr_sz + udp_len)) {
+		DEBUG_ERR("cant pull udp payload\n");
+		return false;
+	}
+
+	*sport           = ntohs(uh->source);
+	*dport           = ntohs(uh->dest);
+	info->smac       = smac;
+	info->l4_payload = (uint8_t *)uh + sizeof(struct udphdr);
+	info->l4_len     = udp_len - sizeof(struct udphdr);
+	return true;
+}
+
+/*
  * Ingress Netfilter hook function registered in kernel.
  */
 static unsigned int sdc_nf_ingress_hook(void *priv, struct sk_buff *skb,
 					const struct nf_hook_state *state)
 {
 	struct sdc_features_ext_pkt_info info = {0};
-	uint16_t sport, dport, udp_len;
+	uint16_t sport, dport;
 	uint8_t ipv4_hdr_sz;
+	uint8_t tcp_hdr_sz;
 	struct ethhdr *eh;
-	struct udphdr *uh;
 	struct iphdr *ih;
 
-	/*
-	 * TODO: Check if we need to handle v6, or vlan or pppoe here.
-	 */
-	eh = (struct ethhdr *)eth_hdr(skb);
-	if (!eh) {
+	if (!sdc_parse_eth_ip(skb, &eh, &ih, &ipv4_hdr_sz))
+		return NF_ACCEPT;
+
+	if (ih->protocol == IPPROTO_UDP) {
+		if (!sdc_parse_udp(skb, ih, ipv4_hdr_sz, eh->h_source,
+				   &info, &sport, &dport))
+			return NF_ACCEPT;
+
+		if (sport == SDC_FEATURES_EXT_DHCP_SPORT || sport == SDC_FEATURES_EXT_DHCP_CPORT ||
+		    dport == SDC_FEATURES_EXT_DHCP_SPORT || dport == SDC_FEATURES_EXT_DHCP_CPORT) {
+			sdc_features_ext_dhcp(&sdc_ctx, skb, &info);
+			return NF_ACCEPT;
+		}
+
+		/* TODO: Maybe check for multicast destination ip as well to be safe. */
+		if (sport == SDC_FEATURES_EXT_MDNS_PORT || dport == SDC_FEATURES_EXT_MDNS_PORT) {
+			sdc_features_ext_dns(&sdc_ctx, skb, &info, true);
+			return NF_ACCEPT;
+		}
+
+		if (sport == SDC_FEATURES_EXT_DNS_PORT || dport == SDC_FEATURES_EXT_DNS_PORT) {
+			sdc_features_ext_dns(&sdc_ctx, skb, &info, false);
+			return NF_ACCEPT;
+		}
+
+		if (sport == SDC_FEATURES_EXT_SSDP_PORT || dport == SDC_FEATURES_EXT_SSDP_PORT) {
+			sdc_features_ext_ssdp(&sdc_ctx, skb, &info);
+			return NF_ACCEPT;
+		}
+
+		/* QUIC uses UDP port 443 — distinct from TLS which is TCP port 443. */
+		if (sport == SDC_FEATURES_EXT_QUIC_PORT || dport == SDC_FEATURES_EXT_QUIC_PORT) {
+			sdc_features_ext_quic(&sdc_ctx, skb, &info);
+			return NF_ACCEPT;
+		}
+
+	} else if (ih->protocol == IPPROTO_TCP) {
+		struct tcphdr *th;
+
+		if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct tcphdr)))
+			return NF_ACCEPT;
+
+		th = (struct tcphdr *)(skb->data + ipv4_hdr_sz);
+
+		/* SYN/FIN/RST carry no TLS payload — skip before port check. */
+		if (th->syn || th->fin || th->rst)
+			return NF_ACCEPT;
+
+		sport = ntohs(th->source);
+		dport = ntohs(th->dest);
+
+		/*
+		 * TLS ports: 443 (HTTPS), 8443 (alt HTTPS), 8883 (MQTT/TLS),
+		 * 5223 (Apple APNS), 5228 (Google FCM), 853 (DNS over TLS).
+		 */
+		static const uint16_t sdc_tls_ports[] = {
+			443, 8443, 8883, 5223, 5228, 853, 0
+		};
+		for (int i = 0; sdc_tls_ports[i]; i++) {
+			if (sport == sdc_tls_ports[i] || dport == sdc_tls_ports[i]) {
+				tcp_hdr_sz      = th->doff * 4;
+				info.smac       = eh->h_source;
+				info.l4_payload = (uint8_t *)th + tcp_hdr_sz;
+				info.l4_len     = ntohs(ih->tot_len) - ipv4_hdr_sz - tcp_hdr_sz;
+				if (info.l4_len > 0 &&
+				    pskb_may_pull(skb, ipv4_hdr_sz + tcp_hdr_sz + info.l4_len))
+					sdc_features_ext_tls(&sdc_ctx, skb, &info);
+				break;
+			}
+		}
+	}
+
+	return NF_ACCEPT;
+}
+
+/*
+ * Egress Netfilter hook function — captures server-to-client frames
+ * (DHCP Offer/ACK/NAK and DNS responses) and updates per-device counters.
+ * Device is looked up by chaddr (DHCP) or destination MAC (DNS).
+ * Anomaly counters in sdc_ctx track lookup misses for observability.
+ */
+static unsigned int sdc_nf_egress_hook(void *priv, struct sk_buff *skb,
+					const struct nf_hook_state *state)
+{
+	struct sdc_features_ext_pkt_info info = {0};
+	uint16_t sport, dport;
+	uint8_t ipv4_hdr_sz;
+	struct ethhdr *eh;
+	struct iphdr *ih;
+
+	if (!sdc_parse_eth_ip(skb, &eh, &ih, &ipv4_hdr_sz))
+		return NF_ACCEPT;
+
+	if (ih->protocol != IPPROTO_UDP)
+		return NF_ACCEPT;
+
+	if (!sdc_parse_udp(skb, ih, ipv4_hdr_sz, eh->h_source,
+			   &info, &sport, &dport))
+		return NF_ACCEPT;
+
+	if (sport == SDC_FEATURES_EXT_DHCP_SPORT || dport == SDC_FEATURES_EXT_DHCP_CPORT) {
+		sdc_features_ext_dhcp_egress(&sdc_ctx, skb, &info);
 		return NF_ACCEPT;
 	}
 
-	if (eh->h_proto != htons(ETH_P_IP)) {
-		return NF_ACCEPT;
-	}
-
-	if (!pskb_may_pull(skb, sizeof(struct iphdr))) {
-		return NF_ACCEPT;
-	}
-
-	/*
-	 * TODO: Check if TCP + DNS is a real usecase.
-	 * All the captures only show UDP + DNS but RFC doesnt mandate it.
-	 */
-	ih = (struct iphdr *)(skb->data);
-	if (ih->protocol != IPPROTO_UDP) {
-		return NF_ACCEPT;
-	}
-
-	/*
-	 * IP header length is in 32 bit words.
-	 */
-	ipv4_hdr_sz = ih->ihl * 4;
-	if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct udphdr))) {
-		DEBUG_ERR("cant pull udp\n");
-		return NF_ACCEPT;
-	}
-
-	uh = (struct udphdr *)(skb->data + ipv4_hdr_sz);
-	udp_len =  ntohs(uh->len);
-
-	/*
-	 * Check if can access l4 payload.
-	 */
-	if (!pskb_may_pull(skb, ipv4_hdr_sz + udp_len)) {
-		DEBUG_ERR("cant pull udp  payload\n");
-		return NF_ACCEPT;
-	}
-
-	sport = ntohs(uh->source);
-	dport = ntohs(uh->dest);
-
-
-	/*
-	 * Update the pkf info required for feature extraction specific to protocol.
-	 */
-	info.smac = eh->h_source;
-	info.l4_payload = (uint8_t *)uh + sizeof(struct udphdr);
-	info.l4_len = udp_len - sizeof(struct udphdr);
-
-	/*
-	 * Port based protocol handler checks.
-	 *
-	 * TODO: Check if we need both the directions or just one direction is enough.
-	 * For now checking for both the directions.
-	 */
-	if (sport == SDC_FEATURES_EXT_DHCP_SPORT|| sport == SDC_FEATURES_EXT_DHCP_CPORT || dport == SDC_FEATURES_EXT_DHCP_SPORT || dport == SDC_FEATURES_EXT_DHCP_CPORT) {
-		sdc_features_ext_dhcp(&sdc_ctx, skb, &info);
-		return NF_ACCEPT;
-	}
-
-	/*
-	 * TODO: Maybe check for multicast destination ip as well to be safe.
-	 */
-	if (sport == SDC_FEATURES_EXT_MDNS_PORT || dport == SDC_FEATURES_EXT_MDNS_PORT) {
-		sdc_features_ext_dns(&sdc_ctx, skb, &info, true);
-		return NF_ACCEPT;
-	}
-
-	if (sport == SDC_FEATURES_EXT_DNS_PORT || dport == SDC_FEATURES_EXT_DNS_PORT) {
-		sdc_features_ext_dns(&sdc_ctx, skb, &info, false);
+	if (sport == SDC_FEATURES_EXT_DNS_PORT) {
+		sdc_features_ext_dns_egress(&sdc_ctx, skb, &info, eh->h_dest);
 		return NF_ACCEPT;
 	}
 
@@ -225,14 +312,14 @@ int sdc_add_tracked_if_by_name(const char *ifname)
 			}
 
 			tif->dev = dev;
-			ops = &tif->nf_hook;
-
 			/*
 			 * Configure the netfilter hook ops and add to the hook.
 			 */
+			ops = &tif->nf_ingress_hook;
 			ops->hook = sdc_nf_ingress_hook;
 			ops->pf = NFPROTO_NETDEV;
 			ops->hooknum = NF_NETDEV_INGRESS;
+
 			/*
 			 * TODO:Confirm if this priority work for all the cases with
 			 * qdisc folks.
@@ -242,6 +329,21 @@ int sdc_add_tracked_if_by_name(const char *ifname)
 
 			if (nf_register_net_hook(&init_net, ops)) {
 				DEBUG_ERR("Failed to register net hook\n");
+				kfree(tif);
+				ret = -EINVAL;
+				goto done;
+			}
+
+			ops = &tif->nf_egress_hook;
+			ops->hook = sdc_nf_egress_hook;
+			ops->pf = NFPROTO_NETDEV;
+			ops->hooknum = NF_NETDEV_EGRESS;
+			ops->priority = NF_IP_PRI_FIRST;
+			ops->dev = dev;
+
+			if (nf_register_net_hook(&init_net, ops)) {
+				DEBUG_ERR("Failed to register egress net hook\n");
+				nf_unregister_net_hook(&init_net, &tif->nf_ingress_hook);
 				kfree(tif);
 				ret = -EINVAL;
 				goto done;
@@ -271,7 +373,8 @@ static void sdc_del_tracked_if(struct sdc_tracked_if *tif)
 		return;
 	}
 
-	nf_unregister_net_hook(&init_net, &tif->nf_hook);
+	nf_unregister_net_hook(&init_net, &tif->nf_ingress_hook);
+	nf_unregister_net_hook(&init_net, &tif->nf_egress_hook);
 	DEBUG_INFO("%px is the netdevice for delete\n", tif->dev);
 	dev_put(tif->dev);
 	kfree(tif);
@@ -502,6 +605,32 @@ static int sdc_macdb_handler(struct ctl_table *table, int write,
 }
 
 /*
+ * Sysctl min/max bounds for runtime-configurable parameters.
+ */
+static int sdc_buf_size_min = 512;
+static int sdc_buf_size_max = SDC_MACDB_BUF_SZ;
+static int sdc_collection_timeout_min = 1;
+static int sdc_collection_timeout_max = 300;
+
+/*
+ * Read-only sysctl handler for atomic_t counters.
+ * Copies the current atomic value to a local int and returns it via proc_dointvec.
+ */
+static int sdc_proc_atomic_handler(struct ctl_table *table, int write,
+				    void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct ctl_table tmp = *table;
+	int val;
+
+	if (write)
+		return -EPERM;
+
+	val = atomic_read((atomic_t *)table->data);
+	tmp.data = &val;
+	return proc_dointvec(&tmp, write, buffer, lenp, ppos);
+}
+
+/*
  * Sysctl table for SDC
  */
 static struct ctl_table sdc_table[] = {
@@ -519,6 +648,87 @@ static struct ctl_table sdc_table[] = {
 		.mode		= 0644,
 		.proc_handler	= sdc_macdb_handler,
 	},
+	{
+		.procname	= "buf_size",
+		.data		= &sdc_ctx.buf_size,
+		.maxlen		= sizeof(sdc_ctx.buf_size),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &sdc_buf_size_min,
+		.extra2		= &sdc_buf_size_max,
+	},
+	{
+		.procname	= "collection_timeout",
+		.data		= &sdc_ctx.collection_timeout,
+		.maxlen		= sizeof(sdc_ctx.collection_timeout),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &sdc_collection_timeout_min,
+		.extra2		= &sdc_collection_timeout_max,
+	},
+	{
+		.procname	= "drop_dhcp",
+		.data		= &sdc_ctx.drop_dhcp,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "drop_dns",
+		.data		= &sdc_ctx.drop_dns,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "drop_mdns",
+		.data		= &sdc_ctx.drop_mdns,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "drop_ssdp",
+		.data		= &sdc_ctx.drop_ssdp,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "drop_tls",
+		.data		= &sdc_ctx.drop_tls,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "drop_quic",
+		.data		= &sdc_ctx.drop_quic,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "egress_dhcp_miss",
+		.data		= &sdc_ctx.egress_dhcp_miss,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "egress_dns_miss",
+		.data		= &sdc_ctx.egress_dns_miss,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
+	{
+		.procname	= "tele_queue_drop",
+		.data		= &sdc_ctx.tele_queue_drop,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
+		.proc_handler	= sdc_proc_atomic_handler,
+	},
 	{ }
 };
 
@@ -529,6 +739,17 @@ static int __init sdc_init(void)
 {
 	spin_lock_init(&sdc_ctx.lock);
 	sdc_ctx.num_devs = 0;
+	sdc_ctx.buf_size = SDC_MACDB_BUF_SZ;
+	sdc_ctx.collection_timeout = SDC_MACDB_TIMER_TIMEOUT_SECS;
+	atomic_set(&sdc_ctx.egress_dhcp_miss, 0);
+	atomic_set(&sdc_ctx.egress_dns_miss, 0);
+	atomic_set(&sdc_ctx.tele_queue_drop, 0);
+	atomic_set(&sdc_ctx.drop_dhcp, 0);
+	atomic_set(&sdc_ctx.drop_dns, 0);
+	atomic_set(&sdc_ctx.drop_mdns, 0);
+	atomic_set(&sdc_ctx.drop_ssdp, 0);
+	atomic_set(&sdc_ctx.drop_tls, 0);
+	atomic_set(&sdc_ctx.drop_quic, 0);
 
 	/*
 	 * Register sysctl table at /proc/sys/net/sdc/
@@ -567,7 +788,8 @@ static void __exit sdc_exit(void)
 	for (int i = 0; i < SDC_MAX_IF; i++) {
 		tif = sdc_ctx.tif[i];
 		if (tif) {
-			nf_unregister_net_hook(&init_net, &tif->nf_hook);
+			nf_unregister_net_hook(&init_net, &tif->nf_ingress_hook);
+			nf_unregister_net_hook(&init_net, &tif->nf_egress_hook);
 			dev_put(tif->dev);
 		}
 	}

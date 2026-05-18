@@ -26,15 +26,48 @@ static inline unsigned long sdc_macdb_hash(const uint8_t *mac)
 static void sdc_macdb_timer_cb(struct timer_list *t)
 {
 	struct sdc_macdb_entry *entry = from_timer(entry, t, timer);
+	struct sdc_telemetry_stats_val sv;
+	struct sdc_telemetry_tlv tlv = {0};
 
 	DEBUG_INFO("%pM:Timer triggered moving the device info to userspace tx queue\n", entry->mac);
+
+	/*
+	 * Serialize per-device counters into a STATS TLV before sending.
+	 * Per-type drop_* fields indicate which protocol's data is incomplete.
+	 */
+	sv.dhcp_discover_count   = atomic_read(&entry->dhcp_discover_count);
+	sv.dhcp_offer_count      = atomic_read(&entry->dhcp_offer_count);
+	sv.dhcp_ack_count        = atomic_read(&entry->dhcp_ack_count);
+	sv.dhcp_nak_count        = atomic_read(&entry->dhcp_nak_count);
+	sv.drop_dhcp             = atomic_read(&entry->drop_dhcp);
+	sv.dns_response_count    = atomic_read(&entry->dns_response_count);
+	sv.dns_nxdomain_count    = atomic_read(&entry->dns_nxdomain_count);
+	sv.dns_servfail_count    = atomic_read(&entry->dns_servfail_count);
+	sv.drop_dns              = atomic_read(&entry->drop_dns);
+	sv.drop_mdns             = atomic_read(&entry->drop_mdns);
+	sv.ssdp_pkt_count        = atomic_read(&entry->ssdp_pkt_count);
+	sv.drop_ssdp             = atomic_read(&entry->drop_ssdp);
+	sv.tls_ch_count          = atomic_read(&entry->tls_ch_count);
+	sv.drop_tls              = atomic_read(&entry->drop_tls);
+	sv.quic_initial_count    = atomic_read(&entry->quic_initial_count);
+	sv.quic_version_bitmap   = atomic_read(&entry->quic_version_bitmap);
+	sv.drop_quic             = atomic_read(&entry->drop_quic);
+
+	tlv.type  = SDC_TELEMETRY_TYPE_STATS;
+	tlv.len   = sizeof(sv) + SDC_TELEMETRY_TLV_MDATA_SZ;
+	tlv.value = (uint8_t *)&sv;
+	sdc_telemetry_add_tlv(entry->data, &tlv, sdc_ctx.buf_size);
 
 	entry->state = SDC_MACDB_MAC_STATE_COLLECTED;
 
 	/*
 	 * Send out the buffer to the telemetry queue.
 	 */
-	sdc_telemetry_enqueue(&sdc_ctx.tele_ctx, entry->data);
+	if (!sdc_telemetry_enqueue(&sdc_ctx.tele_ctx, entry->data)) {
+		atomic_inc(&sdc_ctx.tele_queue_drop);
+		DEBUG_WARN("%pM: telemetry queue full, device buffer dropped\n", entry->mac);
+		kfree(entry->data);
+	}
 	entry->data = NULL;
 }
 
@@ -46,6 +79,25 @@ void sdc_macdb_deref(struct sdc_macdb_ctx *ctx, struct sdc_macdb_entry *entry) {
 		kfree(entry->data);
 		kfree(entry);
 	}
+}
+
+/*
+ * Look up a MAC DB entry without creating one.
+ * Used by the egress hook to update counters for known devices only.
+ * Returns entry with refcount incremented; caller must sdc_macdb_deref.
+ */
+struct sdc_macdb_entry *sdc_macdb_get(struct sdc_macdb_ctx *ctx, const uint8_t *mac)
+{
+	struct sdc_macdb_entry *entry;
+	unsigned long key = sdc_macdb_hash(mac);
+
+	hash_for_each_possible(ctx->htable, entry, hnode, key) {
+		if (ether_addr_equal(entry->mac, mac)) {
+			refcount_inc(&entry->ref);
+			return entry;
+		}
+	}
+	return NULL;
 }
 
 /*
@@ -76,7 +128,7 @@ struct sdc_macdb_entry *sdc_macdb_get_or_create(struct sdc_macdb_ctx *ctx, const
 	/*
 	 * TODO: See if this can come from a wrapper API from sdc_telemetry file.
 	 */
-	entry->data = kzalloc(SDC_MACDB_BUF_SZ, GFP_ATOMIC);
+	entry->data = kzalloc(sdc_ctx.buf_size, GFP_ATOMIC);
 	if (!entry->data) {
 		DEBUG_ERR("MACDB entry buffer alloc failed for %pM\n", smac);
 		kfree(entry);
@@ -97,10 +149,10 @@ struct sdc_macdb_entry *sdc_macdb_get_or_create(struct sdc_macdb_ctx *ctx, const
 	tbuf->len = sizeof(struct sdc_telemetry_buf);
 
 	/*
-	 * Two minute timer.
+	 * Collection window — use the runtime-configurable timeout (seconds).
 	 */
 	timer_setup(&entry->timer, sdc_macdb_timer_cb, 0);
-	mod_timer(&entry->timer, jiffies + msecs_to_jiffies(SDC_MACDB_TIMER_TIMEOUT));
+	mod_timer(&entry->timer, jiffies + sdc_ctx.collection_timeout * HZ);
 
 	/*
 	 * TODO:Figure out a way to add it only on one core,
