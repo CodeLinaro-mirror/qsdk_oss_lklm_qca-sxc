@@ -101,6 +101,12 @@ static bool sdc_parse_eth_ip(struct sk_buff *skb, struct ethhdr **eh,
 	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
 		return false;
 
+	/*
+	 * pskb_may_pull() can reallocate skb->data (pskb_expand_head()),
+	 * invalidating pointers captured before the call. Recompute eh
+	 * against the current linear buffer before returning it.
+	 */
+	*eh = (struct ethhdr *)eth_hdr(skb);
 	*ih = (struct iphdr *)(skb->data);
 	*ipv4_hdr_sz = (*ih)->ihl * 4;
 	return true;
@@ -109,16 +115,15 @@ static bool sdc_parse_eth_ip(struct sk_buff *skb, struct ethhdr **eh,
 /*
  * sdc_parse_udp
  *	Parse UDP header and fill pkt_info with L4 payload pointer and length.
- *	smac is the MAC address to associate with this packet (source or dest
- *	depending on direction — callers supply the right one).
  *	Returns false if payload cannot be pulled.
  */
 static bool sdc_parse_udp(struct sk_buff *skb, struct iphdr *ih,
-			   uint8_t ipv4_hdr_sz, uint8_t *smac,
+			   uint8_t ipv4_hdr_sz,
 			   struct sdc_features_ext_pkt_info *info,
 			   uint16_t *sport, uint16_t *dport)
 {
 	struct udphdr *uh;
+	struct ethhdr *eh;
 	uint16_t udp_len;
 
 	if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct udphdr))) {
@@ -134,9 +139,16 @@ static bool sdc_parse_udp(struct sk_buff *skb, struct iphdr *ih,
 		return false;
 	}
 
+	/*
+	 * The pull above can reallocate skb->data; recompute both header
+	 * pointers against the current linear buffer before use.
+	 */
+	uh = (struct udphdr *)(skb->data + ipv4_hdr_sz);
+	eh = (struct ethhdr *)eth_hdr(skb);
+
 	*sport           = ntohs(uh->source);
 	*dport           = ntohs(uh->dest);
-	info->smac       = smac;
+	info->smac       = eh->h_source;
 	info->l4_payload = (uint8_t *)uh + sizeof(struct udphdr);
 	info->l4_len     = udp_len - sizeof(struct udphdr);
 	return true;
@@ -159,7 +171,7 @@ static unsigned int sdc_nf_ingress_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 
 	if (ih->protocol == IPPROTO_UDP) {
-		if (!sdc_parse_udp(skb, ih, ipv4_hdr_sz, eh->h_source,
+		if (!sdc_parse_udp(skb, ih, ipv4_hdr_sz,
 				   &info, &sport, &dport))
 			return NF_ACCEPT;
 
@@ -193,11 +205,18 @@ static unsigned int sdc_nf_ingress_hook(void *priv, struct sk_buff *skb,
 
 	} else if (ih->protocol == IPPROTO_TCP) {
 		struct tcphdr *th;
+		uint16_t tot_len;
 
 		if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct tcphdr)))
 			return NF_ACCEPT;
 
+		/*
+		 * pskb_may_pull() above can reallocate skb->data; recompute
+		 * ih/th against the current linear buffer before use.
+		 */
+		ih = (struct iphdr *)(skb->data);
 		th = (struct tcphdr *)(skb->data + ipv4_hdr_sz);
+		tot_len = ntohs(ih->tot_len);
 
 		/* SYN/FIN/RST carry no TLS payload — skip before port check. */
 		if (th->syn || th->fin || th->rst)
@@ -215,13 +234,21 @@ static unsigned int sdc_nf_ingress_hook(void *priv, struct sk_buff *skb,
 		};
 		for (int i = 0; sdc_tls_ports[i]; i++) {
 			if (sport == sdc_tls_ports[i] || dport == sdc_tls_ports[i]) {
-				tcp_hdr_sz      = th->doff * 4;
-				info.smac       = eh->h_source;
-				info.l4_payload = (uint8_t *)th + tcp_hdr_sz;
-				info.l4_len     = ntohs(ih->tot_len) - ipv4_hdr_sz - tcp_hdr_sz;
+				tcp_hdr_sz  = th->doff * 4;
+				info.l4_len = tot_len - ipv4_hdr_sz - tcp_hdr_sz;
 				if (info.l4_len > 0 &&
-				    pskb_may_pull(skb, ipv4_hdr_sz + tcp_hdr_sz + info.l4_len))
+				    pskb_may_pull(skb, ipv4_hdr_sz + tcp_hdr_sz + info.l4_len)) {
+					/*
+					 * This pull can also reallocate skb->data;
+					 * recompute eh/th before deriving pointers
+					 * so info references live memory.
+					 */
+					eh = (struct ethhdr *)eth_hdr(skb);
+					th = (struct tcphdr *)(skb->data + ipv4_hdr_sz);
+					info.smac       = eh->h_source;
+					info.l4_payload = (uint8_t *)th + tcp_hdr_sz;
 					sdc_features_ext_tls(&sdc_ctx, skb, &info);
+				}
 				break;
 			}
 		}
@@ -251,7 +278,7 @@ static unsigned int sdc_nf_egress_hook(void *priv, struct sk_buff *skb,
 	if (ih->protocol != IPPROTO_UDP)
 		return NF_ACCEPT;
 
-	if (!sdc_parse_udp(skb, ih, ipv4_hdr_sz, eh->h_source,
+	if (!sdc_parse_udp(skb, ih, ipv4_hdr_sz,
 			   &info, &sport, &dport))
 		return NF_ACCEPT;
 
@@ -261,6 +288,12 @@ static unsigned int sdc_nf_egress_hook(void *priv, struct sk_buff *skb,
 	}
 
 	if (sport == SDC_FEATURES_EXT_DNS_PORT) {
+		/*
+		 * sdc_parse_udp() above can reallocate skb->data via its
+		 * internal pskb_may_pull() calls; recompute eh before
+		 * dereferencing it.
+		 */
+		eh = (struct ethhdr *)eth_hdr(skb);
 		sdc_features_ext_dns_egress(&sdc_ctx, skb, &info, eh->h_dest);
 		return NF_ACCEPT;
 	}
