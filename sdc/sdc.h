@@ -31,6 +31,12 @@
         pr_info("[INFO ][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
 #endif
 
+/* INFO reports lifecycle/configuration and explicitly requested diagnostics.
+ * TRACE is optional, high-frequency packet, collection and command logging;
+ * pr_debug keeps it disabled by default even without dynamic debug. */
+#define DEBUG_TRACE(fmt, ...) \
+	pr_debug("[TRACE][%s:%d] " fmt, __func__, __LINE__, ##__VA_ARGS__)
+
 #define SDC_MAX_IF 10
 #define SDC_MAX_PRINT_OUTPUT 512
 
@@ -52,10 +58,10 @@ struct sdc_tracked_if {
 struct sdc_ctx {
 	struct sdc_tracked_if *tif[SDC_MAX_IF];		/** list of tracked interface*/
 	struct ctl_table_header *sysctl_header;		/** Sysctl table header */
-	spinlock_t lock;				/** global lock for SDC context.*/
 	uint8_t num_devs;				/** Number of devices.*/
 	struct sdc_macdb_ctx macdb_ctx;			/** MAC DB context*/
 	struct sdc_telemetry_ctx tele_ctx;		/** Telemetry context*/
+	u64 window_id;				/** Collection sequence; protected by macdb_ctx.lock. */
 	uint32_t hash_seed;				/** Hash seed for macdb */
 
 	uint32_t buf_size;				/** Per-device telemetry buffer size in bytes (sysctl).*/

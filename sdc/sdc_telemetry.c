@@ -14,35 +14,24 @@ static void sdc_telemetry_deq_interrupt_user(struct sdc_telemetry_ctx *ctx)
 {
 	struct sdc_telemetry_buf *buf = NULL;
 
-	if (!ctx->write_allowed) {
-		DEBUG_INFO("Write buffer not available.\n");
+	spin_lock_bh(&ctx->lock);
+	if (!ctx->mmap_available || ctx->head == ctx->tail) {
+		spin_unlock_bh(&ctx->lock);
 		return;
 	}
 
-	/*
-	 * check if theres data in the queue to be sent to userspace.
-	 * If not, just clear the in_use flag.
-	 */
-	if (ctx->head != ctx->tail) {
-		buf = ctx->queue[ctx->tail];
-		ctx->queue[ctx->tail] = NULL;
-		ctx->tail = (ctx->tail + 1) % SDC_TELEMETRY_Q_MAX;
-	}
+	buf = ctx->queue[ctx->tail];
+	ctx->queue[ctx->tail] = NULL;
+	ctx->tail = (ctx->tail + 1) % SDC_TELEMETRY_Q_MAX;
 
-	if (!buf) {
-		ctx->mmap_empty = true;
-		return;
-	}
-
-	ctx->mmap_empty = false;
-
-	/*
-	 * Copy the buffer and interrupt the user.
-	 */
-	DEBUG_INFO("%pM Sending Device info to userspace\n", buf->mac);
-	memcpy(ctx->mmap_buf, buf, ctx->mmap_size);
-	ctx->write_allowed = false;
-	mmap_telemetry_notify(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC, 0, ctx->mmap_size);
+	/* Serialize RESET with copying and publish only complete payloads. */
+	memset(ctx->mmap_buf, 0, ctx->mmap_size);
+	memcpy(ctx->mmap_buf, buf, buf->len);
+	ctx->mmap_available = false;
+	mmap_telemetry_notify(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC,
+			     MMAP_TELEMETRY_MEM_TYPE_SDC, 0, ctx->mmap_size);
+	spin_unlock_bh(&ctx->lock);
+	wake_up_interruptible(&ctx->waitq);
 
 	kfree(buf);
 }
@@ -59,7 +48,9 @@ static void sdc_telemetry_work_handler(struct work_struct *work)
 static ssize_t sdc_telemetry_write(struct file *file, const char __user *buf, size_t len, loff_t *ppos)
 {
 	struct sdc_telemetry_ctx *ctx = &sdc_ctx.tele_ctx;
-	ctx->mmap_empty = true;
+	spin_lock_bh(&ctx->lock);
+	ctx->mmap_available = true;
+	spin_unlock_bh(&ctx->lock);
 	queue_work(system_wq, &ctx->work);
 	return len;
 }
@@ -71,21 +62,13 @@ static ssize_t sdc_telemetry_write(struct file *file, const char __user *buf, si
 static unsigned int sdc_telemetry_poll(struct file *file, poll_table *wait)
 {
 	struct sdc_telemetry_ctx *ctx = &sdc_ctx.tele_ctx;
+	unsigned int events;
 	poll_wait(file, &ctx->waitq, wait);
+	spin_lock_bh(&ctx->lock);
+	events = ctx->mmap_available ? 0 : POLLIN;
+	spin_unlock_bh(&ctx->lock);
 
-	/*
-	 * If theres data to be sent to userspace.
-	 * return POLLING. This will wake up the userspace.
-	 */
-	if (!ctx->mmap_empty) {
-		return POLLIN;
-	}
-
-	/*
-	 * Nothing to send to userspace.
-	 * Let the userspace sleep till the next set of data is ready.
-	 */
-	return 0;
+	return events;
 }
 
 static const struct file_operations sdc_telemetry_fops = {
@@ -112,7 +95,8 @@ bool sdc_telemetry_add_tlv(struct sdc_telemetry_buf *buf, struct sdc_telemetry_t
 	 * CHeck if we have space to add the buffer.
 	 * Can handle the re-alloc here. But mostly not needed.
 	 */
-	if (buf->len + tlv->len > max_len) {
+	if (buf->len < sizeof(*buf) || tlv->len < SDC_TELEMETRY_TLV_MDATA_SZ ||
+	    !tlv->value || buf->len > max_len || tlv->len > max_len - buf->len) {
 	       return false;
 	}
 
@@ -143,6 +127,9 @@ bool sdc_telemetry_enqueue(struct sdc_telemetry_ctx *ctx, struct sdc_telemetry_b
 {
 	bool can_flush = false;
 
+	if (!buf || buf->len < sizeof(*buf) || buf->len > ctx->mmap_size)
+		return false;
+
 	spin_lock_bh(&ctx->lock);
 
 	int next_head = (ctx->head + 1) % SDC_TELEMETRY_Q_MAX;
@@ -166,7 +153,7 @@ bool sdc_telemetry_enqueue(struct sdc_telemetry_ctx *ctx, struct sdc_telemetry_b
 	 * If its full, we just return withouth queuing the work unit.
 	 * When we get an interrupt from the userspace, we go ahead and queue the work unit.
 	 */
-	if (ctx->mmap_empty) {
+	if (ctx->mmap_available) {
 		can_flush = true;
 	}
 
@@ -189,7 +176,7 @@ static int sdc_telemetry_notifier_call(struct notifier_block *nb, unsigned long 
 	int ret;
 	struct sdc_telemetry_msg_req *req = (struct sdc_telemetry_msg_req *)data;
 
-	DEBUG_INFO("SDC Notifier function\n");
+	DEBUG_TRACE("SDC Notifier function\n");
 	switch (req->msg_type) {
 	case SDC_TELEMETRY_MSG_ADDIF:
 		DEBUG_INFO("sdc_telemetry_notifier_call: add intf_name %s\n", req->msg.add_del_if.ifname);
@@ -210,9 +197,10 @@ static int sdc_telemetry_notifier_call(struct notifier_block *nb, unsigned long 
 		break;
 
 	case SDC_TELEMETRY_MSG_RESET:
-		DEBUG_INFO("Write region read by userspace, reset write bit.\n");
-		sdc_ctx.tele_ctx.write_allowed = true;
-		sdc_ctx.tele_ctx.mmap_empty = true;
+		DEBUG_TRACE("Write region read by userspace, reset write bit.\n");
+		spin_lock_bh(&sdc_ctx.tele_ctx.lock);
+		sdc_ctx.tele_ctx.mmap_available = true;
+		spin_unlock_bh(&sdc_ctx.tele_ctx.lock);
 		queue_work(system_wq, &sdc_ctx.tele_ctx.work);
 
 		break;
@@ -239,23 +227,15 @@ int sdc_telemetry_init(struct sdc_telemetry_ctx *ctx)
 {
 	int ret;
 
-	ret = misc_register(&sdc_telemetry_miscdev);
-	if (ret) {
-		return ret;
-	}
-
-	mmap_telemetry_register_notifier(&sdc_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
 	ctx->mmap_buf = mmap_telemetry_alloc_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC,
 						MMAP_TELEMETRY_MEM_TYPE_SDC,
 						SDC_TELEMETRY_BUF_SZ , false);
 	if (!ctx->mmap_buf) {
-		misc_deregister(&sdc_telemetry_miscdev);
 		return -ENOMEM;
 	}
 
-	ctx->write_allowed = true;
 	ctx->mmap_size = SDC_TELEMETRY_BUF_SZ;
-	ctx->mmap_empty = true;
+	ctx->mmap_available = true;
 
 	ctx->head = 0;
 	ctx->tail = 0;
@@ -267,14 +247,35 @@ int sdc_telemetry_init(struct sdc_telemetry_ctx *ctx)
 	 */
 	init_waitqueue_head(&ctx->waitq);
 	INIT_WORK(&ctx->work, sdc_telemetry_work_handler);
+	ret = misc_register(&sdc_telemetry_miscdev);
+	if (ret)
+		goto free_mem;
+	ret = mmap_telemetry_register_notifier(&sdc_notifier,
+		MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
+	if (ret) {
+		misc_deregister(&sdc_telemetry_miscdev);
+		cancel_work_sync(&ctx->work);
+		goto free_mem;
+	}
 	printk("Allocated mmap of size %u for SDC\n", ctx->mmap_size);
 	return 0;
+
+free_mem:
+	mmap_telemetry_free_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
+	return ret;
+}
+
+void sdc_telemetry_quiesce(void)
+{
+	mmap_telemetry_unregister_notifier(&sdc_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
+	misc_deregister(&sdc_telemetry_miscdev);
 }
 
 void sdc_telemetry_deinit(struct sdc_telemetry_ctx *ctx)
 {
 	int tail;
 	int head;
+	cancel_work_sync(&ctx->work);
 
 	/*
 	 * Drain the queue.
@@ -295,7 +296,4 @@ void sdc_telemetry_deinit(struct sdc_telemetry_ctx *ctx)
 	 * Free MMAP memory.
 	 */
 	mmap_telemetry_free_mem(MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
-	mmap_telemetry_unregister_notifier(&sdc_notifier, MMAP_TELEMETRY_UIO_DEV_CATEGORY_SXC, MMAP_TELEMETRY_MEM_TYPE_SDC);
-
-	misc_deregister(&sdc_telemetry_miscdev);
 }

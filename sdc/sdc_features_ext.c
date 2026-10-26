@@ -23,23 +23,19 @@ void sdc_features_ext_dhcp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 		DEBUG_ERR("DHCP Packet info is missing or malformed.\n");
 		return;
 	}
-	/*
-	 * TODO: Optimize the lock.
-	 */
 	entry = sdc_macdb_get_or_create(mctx, info->smac);
 	if (!entry) {
 		return;
 	}
 
+	spin_lock_bh(&entry->lock);
 	if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 	dh = (struct sdc_features_ext_dhcp_header *)info->l4_payload;
 	if (ntohl(dh->magic_cookie) != SDC_FEATURES_EXT_DHCP_MAGIC) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 	/*
@@ -62,8 +58,7 @@ void sdc_features_ext_dhcp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 	while (remaining > 0) {
 		uint8_t code = opt_ptr[0];
 		if (code == SDC_FEATURES_EXT_DHCP_OPN_CODE_END) {
-			sdc_macdb_deref(mctx, entry);
-			return;
+			goto out_unlock;
 		}
 
 		if (code == SDC_FEATURES_EXT_DHCP_OPN_CODE_PAD) {
@@ -72,10 +67,12 @@ void sdc_features_ext_dhcp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 			continue;
 		}
 
+		if (remaining < 2) {
+			goto out_unlock;
+		}
 		uint8_t len = opt_ptr[1];
-		if (remaining < len) {
-			sdc_macdb_deref(mctx, entry);
-			return;
+		if (len > remaining - 2) {
+			goto out_unlock;
 		}
 
 		/*
@@ -86,7 +83,7 @@ void sdc_features_ext_dhcp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 		 */
 		if (code == SDC_FEATURES_EXT_DHCP_OPN_CODE_MSG_TYPE && (len == 1)) {
 			if (opt_ptr[2] == SDC_FEATURES_EXT_DHCP_OPN_VAL_REQ) {
-				DEBUG_INFO("%pM: DHCP request frame, Adding TLV\n", entry->mac);
+				DEBUG_TRACE("%pM: DHCP request frame, Adding TLV\n", entry->mac);
 				struct sdc_telemetry_tlv tlv = {0};
 				tlv.type = SDC_TELEMETRY_TYPE_DHCP;
 				/*
@@ -94,17 +91,15 @@ void sdc_features_ext_dhcp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 				 */
 				tlv.len = payload_size + 3;
 				tlv.value = payload_ptr;
-				if (!sdc_telemetry_add_tlv(entry->data, &tlv, ctx->buf_size)) {
+				if (!sdc_telemetry_add_tlv(entry->data, &tlv, entry->data_capacity)) {
 					atomic_inc(&entry->drop_dhcp);
 					atomic_inc(&ctx->drop_dhcp);
 				}
-				sdc_macdb_deref(mctx, entry);
-				return;
+				goto out_unlock;
 			} else if (opt_ptr[2] == SDC_FEATURES_EXT_DHCP_OPN_VAL_DISCOVER) {
-				DEBUG_INFO("%pM: DHCP discover frame\n", entry->mac);
+				DEBUG_TRACE("%pM: DHCP discover frame\n", entry->mac);
 				atomic_inc(&entry->dhcp_discover_count);
-				sdc_macdb_deref(mctx, entry);
-				return;
+				goto out_unlock;
 			}
 		}
 
@@ -112,6 +107,8 @@ void sdc_features_ext_dhcp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 		remaining -= 2 + len;
 	}
 
+out_unlock:
+	spin_unlock_bh(&entry->lock);
 	sdc_macdb_deref(mctx, entry);
 }
 
@@ -150,9 +147,9 @@ void sdc_features_ext_dhcp_egress(struct sdc_ctx *ctx, struct sk_buff *skb, stru
 		return;
 	}
 
+	spin_lock_bh(&entry->lock);
 	if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 
@@ -172,6 +169,8 @@ void sdc_features_ext_dhcp_egress(struct sdc_ctx *ctx, struct sk_buff *skb, stru
 		if (remaining < 2)
 			break;
 		uint8_t len = opt_ptr[1];
+		if (len > remaining - 2)
+			break;
 		if (code == SDC_FEATURES_EXT_DHCP_OPN_CODE_MSG_TYPE && len == 1) {
 			switch (opt_ptr[2]) {
 			case SDC_FEATURES_EXT_DHCP_OPN_VAL_OFFER:
@@ -190,6 +189,8 @@ void sdc_features_ext_dhcp_egress(struct sdc_ctx *ctx, struct sk_buff *skb, stru
 		remaining -= 2 + len;
 	}
 
+out_unlock:
+	spin_unlock_bh(&entry->lock);
 	sdc_macdb_deref(mctx, entry);
 }
 
@@ -225,9 +226,9 @@ void sdc_features_ext_dns_egress(struct sdc_ctx *ctx, struct sk_buff *skb, struc
 		return;
 	}
 
+	spin_lock_bh(&entry->lock);
 	if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 	atomic_inc(&entry->dns_response_count);
@@ -238,6 +239,8 @@ void sdc_features_ext_dns_egress(struct sdc_ctx *ctx, struct sk_buff *skb, struc
 	else if (rcode == SDC_FEATURES_EXT_DNS_RCODE_SERVFAIL)
 		atomic_inc(&entry->dns_servfail_count);
 
+out_unlock:
+	spin_unlock_bh(&entry->lock);
 	sdc_macdb_deref(mctx, entry);
 }
 
@@ -266,14 +269,14 @@ void sdc_features_ext_ssdp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 		return;
 	}
 
+	spin_lock_bh(&entry->lock);
 	if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 	atomic_inc(&entry->ssdp_pkt_count);
 
-	DEBUG_INFO("%pM: SSDP frame, pkt_count=%d\n", entry->mac,
+	DEBUG_TRACE("%pM: SSDP frame, pkt_count=%d\n", entry->mac,
 		   atomic_read(&entry->ssdp_pkt_count));
 
 	/*
@@ -310,7 +313,7 @@ void sdc_features_ext_ssdp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 				tlv.type = SDC_TELEMETRY_TYPE_SSDP;
 				tlv.len = sizeof(*sv) + usn_len + SDC_TELEMETRY_TLV_MDATA_SZ;
 				tlv.value = (uint8_t *)sv;
-				if (!sdc_telemetry_add_tlv(entry->data, &tlv, ctx->buf_size)) {
+				if (!sdc_telemetry_add_tlv(entry->data, &tlv, entry->data_capacity)) {
 					atomic_inc(&entry->drop_ssdp);
 					atomic_inc(&ctx->drop_ssdp);
 				} else
@@ -330,6 +333,8 @@ void sdc_features_ext_ssdp(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 		}
 	}
 
+out_unlock:
+	spin_unlock_bh(&entry->lock);
 	sdc_macdb_deref(mctx, entry);
 }
 
@@ -359,24 +364,26 @@ void sdc_features_ext_tls(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_f
 	if (!entry)
 		return;
 
+	spin_lock_bh(&entry->lock);
 	if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 	atomic_inc(&entry->tls_ch_count);
 
-	DEBUG_INFO("%pM: TLS ClientHello frame, tls_ch_count=%d\n", entry->mac,
+	DEBUG_TRACE("%pM: TLS ClientHello frame, tls_ch_count=%d\n", entry->mac,
 		   atomic_read(&entry->tls_ch_count));
 
 	tlv.type  = SDC_TELEMETRY_TYPE_TLS;
 	tlv.len   = info->l4_len + SDC_TELEMETRY_TLV_MDATA_SZ;
 	tlv.value = info->l4_payload;
-	if (!sdc_telemetry_add_tlv(entry->data, &tlv, ctx->buf_size)) {
+	if (!sdc_telemetry_add_tlv(entry->data, &tlv, entry->data_capacity)) {
 		atomic_inc(&entry->drop_tls);
 		atomic_inc(&ctx->drop_tls);
 	}
 
+out_unlock:
+	spin_unlock_bh(&entry->lock);
 	sdc_macdb_deref(mctx, entry);
 }
 
@@ -395,17 +402,14 @@ void sdc_features_ext_dns(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_f
 		return;
 	}
 
-	/*
-	 * TODO: Optimize the lock.
-	 */
 	entry =	sdc_macdb_get_or_create(mctx, info->smac);
 	if (!entry) {
 		return;
 	}
 
+	spin_lock_bh(&entry->lock);
 	if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 
@@ -415,8 +419,7 @@ void sdc_features_ext_dns(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_f
 	 * Check if its a DNS request frame
 	 */
 	if (ntohs(dns->flags) & SDC_FEATURES_EXT_DNS_REQ_MASK) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 	/*
@@ -429,15 +432,15 @@ void sdc_features_ext_dns(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_f
 	 * send to userspace.
 	 */
 	if (is_mdns) {
-		DEBUG_INFO("%pM: mDNS Request frame, adding TLV\n", entry->mac);
+		DEBUG_TRACE("%pM: mDNS Request frame, adding TLV\n", entry->mac);
 		tlv.type = SDC_TELEMETRY_TYPE_MDNS;
 	} else {
-		DEBUG_INFO("%pM: DNS Request frame, adding TLV\n", entry->mac);
+		DEBUG_TRACE("%pM: DNS Request frame, adding TLV\n", entry->mac);
 		tlv.type = SDC_TELEMETRY_TYPE_DNS;
 	}
 	tlv.len = info->l4_len + 3;
 	tlv.value = info->l4_payload;
-	if (!sdc_telemetry_add_tlv(entry->data, &tlv, ctx->buf_size)) {
+	if (!sdc_telemetry_add_tlv(entry->data, &tlv, entry->data_capacity)) {
 		if (is_mdns) {
 			atomic_inc(&entry->drop_mdns);
 			atomic_inc(&ctx->drop_mdns);
@@ -446,8 +449,9 @@ void sdc_features_ext_dns(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_f
 			atomic_inc(&ctx->drop_dns);
 		}
 	}
+out_unlock:
+	spin_unlock_bh(&entry->lock);
 	sdc_macdb_deref(mctx, entry);
-	return;
 }
 
 /*
@@ -497,18 +501,20 @@ void sdc_features_ext_quic(struct sdc_ctx *ctx, struct sk_buff *skb, struct sdc_
 	if (!entry)
 		return;
 
+	spin_lock_bh(&entry->lock);
 	if (entry->state == SDC_MACDB_MAC_STATE_COLLECTED) {
-		sdc_macdb_deref(mctx, entry);
-		return;
+		goto out_unlock;
 	}
 
 	atomic_inc(&entry->quic_initial_count);
 	atomic_or(version_bit, &entry->quic_version_bitmap);
 
-	DEBUG_INFO("%pM: QUIC Initial frame, version_bitmap=0x%x count=%d\n", entry->mac,
+	DEBUG_TRACE("%pM: QUIC Initial frame, version_bitmap=0x%x count=%d\n", entry->mac,
 		   atomic_read(&entry->quic_version_bitmap),
 		   atomic_read(&entry->quic_initial_count));
 
+out_unlock:
+	spin_unlock_bh(&entry->lock);
 	sdc_macdb_deref(mctx, entry);
 }
 

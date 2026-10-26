@@ -79,6 +79,7 @@ typedef enum {
 	SDC_TELEMETRY_TYPE_SSDP,
 	SDC_TELEMETRY_TYPE_TLS,
 	SDC_TELEMETRY_TYPE_STATS,
+	SDC_TELEMETRY_TYPE_WINDOW_ID, /* 8-byte little-endian collection identity */
 } sdc_telemetry_type_t;
 
 /*
@@ -132,15 +133,15 @@ struct sdc_telemetry_ctx {
 	int tail;
 	spinlock_t lock;
 
-	bool mmap_empty;
+	bool mmap_available;	/* Under lock: true until published, false until ACK. */
 	void *mmap_buf;
 	uint16_t mmap_size;
-	bool write_allowed;
 
 	wait_queue_head_t waitq;
 };
 
 extern int sdc_telemetry_init(struct sdc_telemetry_ctx *ctx);
+extern void sdc_telemetry_quiesce(void);
 extern void sdc_telemetry_deinit(struct sdc_telemetry_ctx *ctx);
 extern bool sdc_telemetry_add_tlv(struct sdc_telemetry_buf *buf, struct sdc_telemetry_tlv *tlv, uint16_t max_len);
 extern bool sdc_telemetry_enqueue(struct sdc_telemetry_ctx *ctx, struct sdc_telemetry_buf *buf);

@@ -2,6 +2,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: ISC
 */
+#include <linux/mutex.h>
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/netfilter_ipv4.h>
@@ -10,6 +11,7 @@
 #include <linux/udp.h>
 #include <linux/sysctl.h>
 #include <net/net_namespace.h>
+#include <net/ip.h>
 
 #include "sdc.h"
 
@@ -94,11 +96,16 @@ static void __maybe_unused sdc_print_udp_header(const struct udphdr *udph)
 static bool sdc_parse_eth_ip(struct sk_buff *skb, struct ethhdr **eh,
 			      struct iphdr **ih, uint8_t *ipv4_hdr_sz)
 {
+	int nhoff = skb_network_offset(skb);
+
 	*eh = (struct ethhdr *)eth_hdr(skb);
 	if (!*eh || (*eh)->h_proto != htons(ETH_P_IP))
 		return false;
 
-	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
+	/* RX has pulled Ethernet; TX still includes it. Use the skb's L3 offset. */
+	if (nhoff < 0 || nhoff > skb->len ||
+	    sizeof(struct iphdr) > skb->len - nhoff ||
+	    !pskb_may_pull(skb, nhoff + sizeof(struct iphdr)))
 		return false;
 
 	/*
@@ -107,8 +114,13 @@ static bool sdc_parse_eth_ip(struct sk_buff *skb, struct ethhdr **eh,
 	 * against the current linear buffer before returning it.
 	 */
 	*eh = (struct ethhdr *)eth_hdr(skb);
-	*ih = (struct iphdr *)(skb->data);
+	*ih = (struct iphdr *)skb_network_header(skb);
 	*ipv4_hdr_sz = (*ih)->ihl * 4;
+	/* Hooks run before normal IP validation/reassembly. */
+	if ((*ih)->version != 4 || *ipv4_hdr_sz < sizeof(struct iphdr) ||
+	    ntohs((*ih)->tot_len) < *ipv4_hdr_sz ||
+	    ntohs((*ih)->tot_len) > skb->len - nhoff || ip_is_fragment(*ih))
+		return false;
 	return true;
 }
 
@@ -125,16 +137,22 @@ static bool sdc_parse_udp(struct sk_buff *skb, struct iphdr *ih,
 	struct udphdr *uh;
 	struct ethhdr *eh;
 	uint16_t udp_len;
+	uint16_t ip_payload_len = ntohs(ih->tot_len) - ipv4_hdr_sz;
 
-	if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct udphdr))) {
+	if (ip_payload_len < sizeof(struct udphdr))
+		return false;
+
+	if (!pskb_may_pull(skb, skb_network_offset(skb) + ipv4_hdr_sz + sizeof(struct udphdr))) {
 		DEBUG_ERR("cant pull udp\n");
 		return false;
 	}
 
-	uh      = (struct udphdr *)(skb->data + ipv4_hdr_sz);
+	uh      = (struct udphdr *)(skb_network_header(skb) + ipv4_hdr_sz);
 	udp_len = ntohs(uh->len);
+	if (udp_len < sizeof(*uh) || udp_len > ip_payload_len)
+		return false;
 
-	if (!pskb_may_pull(skb, ipv4_hdr_sz + udp_len)) {
+	if (!pskb_may_pull(skb, skb_network_offset(skb) + ipv4_hdr_sz + udp_len)) {
 		DEBUG_ERR("cant pull udp payload\n");
 		return false;
 	}
@@ -143,7 +161,7 @@ static bool sdc_parse_udp(struct sk_buff *skb, struct iphdr *ih,
 	 * The pull above can reallocate skb->data; recompute both header
 	 * pointers against the current linear buffer before use.
 	 */
-	uh = (struct udphdr *)(skb->data + ipv4_hdr_sz);
+	uh = (struct udphdr *)(skb_network_header(skb) + ipv4_hdr_sz);
 	eh = (struct ethhdr *)eth_hdr(skb);
 
 	*sport           = ntohs(uh->source);
@@ -207,16 +225,20 @@ static unsigned int sdc_nf_ingress_hook(void *priv, struct sk_buff *skb,
 		struct tcphdr *th;
 		uint16_t tot_len;
 
-		if (!pskb_may_pull(skb, ipv4_hdr_sz + sizeof(struct tcphdr)))
+		if (ntohs(ih->tot_len) - ipv4_hdr_sz < sizeof(struct tcphdr) ||
+		    !pskb_may_pull(skb, skb_network_offset(skb) + ipv4_hdr_sz + sizeof(struct tcphdr)))
 			return NF_ACCEPT;
 
 		/*
 		 * pskb_may_pull() above can reallocate skb->data; recompute
 		 * ih/th against the current linear buffer before use.
 		 */
-		ih = (struct iphdr *)(skb->data);
-		th = (struct tcphdr *)(skb->data + ipv4_hdr_sz);
+		ih = (struct iphdr *)skb_network_header(skb);
+		th = (struct tcphdr *)(skb_network_header(skb) + ipv4_hdr_sz);
 		tot_len = ntohs(ih->tot_len);
+		tcp_hdr_sz = th->doff * 4;
+		if (tcp_hdr_sz < sizeof(*th) || tcp_hdr_sz > tot_len - ipv4_hdr_sz)
+			return NF_ACCEPT;
 
 		/* SYN/FIN/RST carry no TLS payload — skip before port check. */
 		if (th->syn || th->fin || th->rst)
@@ -234,17 +256,16 @@ static unsigned int sdc_nf_ingress_hook(void *priv, struct sk_buff *skb,
 		};
 		for (int i = 0; sdc_tls_ports[i]; i++) {
 			if (sport == sdc_tls_ports[i] || dport == sdc_tls_ports[i]) {
-				tcp_hdr_sz  = th->doff * 4;
 				info.l4_len = tot_len - ipv4_hdr_sz - tcp_hdr_sz;
 				if (info.l4_len > 0 &&
-				    pskb_may_pull(skb, ipv4_hdr_sz + tcp_hdr_sz + info.l4_len)) {
+				    pskb_may_pull(skb, skb_network_offset(skb) + ipv4_hdr_sz + tcp_hdr_sz + info.l4_len)) {
 					/*
 					 * This pull can also reallocate skb->data;
 					 * recompute eh/th before deriving pointers
 					 * so info references live memory.
 					 */
 					eh = (struct ethhdr *)eth_hdr(skb);
-					th = (struct tcphdr *)(skb->data + ipv4_hdr_sz);
+					th = (struct tcphdr *)(skb_network_header(skb) + ipv4_hdr_sz);
 					info.smac       = eh->h_source;
 					info.l4_payload = (uint8_t *)th + tcp_hdr_sz;
 					sdc_features_ext_tls(&sdc_ctx, skb, &info);
@@ -304,7 +325,9 @@ static unsigned int sdc_nf_egress_hook(void *priv, struct sk_buff *skb,
 /*
  * Function to add a new interface to track.
  */
-int sdc_add_tracked_if_by_name(const char *ifname)
+static DEFINE_MUTEX(sdc_if_lock);
+
+static int sdc_add_tracked_if_locked(const char *ifname)
 {
 	struct sdc_tracked_if *tif = NULL;
 	struct nf_hook_ops *ops = NULL;
@@ -397,6 +420,15 @@ done:
 	return ret;
 }
 
+int sdc_add_tracked_if_by_name(const char *ifname)
+{
+	int ret;
+	mutex_lock(&sdc_if_lock);
+	ret = sdc_add_tracked_if_locked(ifname);
+	mutex_unlock(&sdc_if_lock);
+	return ret;
+}
+
 /*
  * Function to delete a tracked interface.
  */
@@ -413,6 +445,36 @@ static void sdc_del_tracked_if(struct sdc_tracked_if *tif)
 	kfree(tif);
 }
 
+/* Release device references before unregister waits for them to drain. */
+static int sdc_netdev_event(struct notifier_block *nb, unsigned long event,
+			    void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	int i;
+
+	if (event != NETDEV_UNREGISTER)
+		return NOTIFY_DONE;
+
+	/* Serialize with lookup/registration and explicit tracking removal. */
+	mutex_lock(&sdc_if_lock);
+	for (i = 0; i < SDC_MAX_IF; i++) {
+		struct sdc_tracked_if *tif = sdc_ctx.tif[i];
+
+		if (tif && tif->dev == dev) {
+			sdc_del_tracked_if(tif);
+			sdc_ctx.tif[i] = NULL;
+			sdc_ctx.num_devs--;
+			break;
+		}
+	}
+	mutex_unlock(&sdc_if_lock);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block sdc_netdev_notifier = {
+	.notifier_call = sdc_netdev_event,
+};
+
 /*
  * Function to delete a tracked interface via its name.
  */
@@ -420,6 +482,8 @@ void sdc_del_tracked_if_by_name(const char *ifname)
 {
 	struct sdc_tracked_if *tif = NULL;
 	int i = 0;
+
+	mutex_lock(&sdc_if_lock);
 
 	/*
 	 * Check if we are tracking this device and unregister the hook.
@@ -434,6 +498,7 @@ void sdc_del_tracked_if_by_name(const char *ifname)
 			break;
 		}
 	}
+	mutex_unlock(&sdc_if_lock);
 }
 
 /*
@@ -444,6 +509,8 @@ void sdc_clear_tracked_if(void)
 	struct sdc_tracked_if *tif = NULL;
 	int i = 0;
 
+	mutex_lock(&sdc_if_lock);
+
 	for (i = 0; i < SDC_MAX_IF; i++) {
 		tif = sdc_ctx.tif[i];
 		if (tif) {
@@ -452,6 +519,7 @@ void sdc_clear_tracked_if(void)
 			sdc_ctx.num_devs--;
 		}
 	}
+	mutex_unlock(&sdc_if_lock);
 }
 
 /*
@@ -469,11 +537,16 @@ static int sdc_tracked_if_handler(struct ctl_table *table, int write,
 	char *token;
 	int ret;
 	int i;
+	char command[SDC_MAX_PRINT_OUTPUT] = {0};
+	struct ctl_table local = *table;
+
+	local.data = command;
+	local.maxlen = sizeof(command);
 
 	/*
 	 * Find the string, return an error if not found
 	 */
-	ret = proc_dostring(table, write, buffer, lenp, ppos);
+	ret = proc_dostring(&local, write, buffer, lenp, ppos);
 	if (ret) {
 		return ret;
 	}
@@ -482,12 +555,14 @@ static int sdc_tracked_if_handler(struct ctl_table *table, int write,
 		/*
 		 * Handle read operation - display all tracked interfaces
 		 */
+		mutex_lock(&sdc_if_lock);
 		for (i = 0; i < SDC_MAX_IF; i++) {
 			tif = sdc_ctx.tif[i];
 			if (tif) {
 				DEBUG_INFO("Tracked interface: %s\n", tif->dev->name);
 			}
 		}
+		mutex_unlock(&sdc_if_lock);
 		*lenp = 0;
 		return ret;
 	}
@@ -495,14 +570,14 @@ static int sdc_tracked_if_handler(struct ctl_table *table, int write,
 	/*
 	 * Handle write operation - parse and execute command
 	 */
-	DEBUG_INFO("Input String: %s\n", sdc_tracked_if_info);
+	DEBUG_INFO("Input String: %s\n", command);
 
-	work_str = sdc_tracked_if_info;
+	work_str = command;
 	token = strsep(&work_str, " ");
 
 	if (!token) {
 		DEBUG_ERR("Invalid input. Usage: echo 'add <ifname>' or 'del <ifname>' or 'clear' > /proc/sys/net/sdc/tracked_ifaces\n");
-		memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+		memset(command, 0, sizeof(command));
 		return -EINVAL;
 	}
 
@@ -513,14 +588,14 @@ static int sdc_tracked_if_handler(struct ctl_table *table, int write,
 		token = strsep(&work_str, " ");
 		if (!token) {
 			DEBUG_ERR("Missing interface name. Usage: echo 'add <ifname>' > /proc/sys/net/sdc/tracked_ifaces\n");
-			memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+			memset(command, 0, sizeof(command));
 			return -EINVAL;
 		}
 
 		ret = sdc_add_tracked_if_by_name(token);
 		if (ret) {
 			DEBUG_ERR("Failed to track interface %s. Error: %d\n", token, ret);
-			memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+			memset(command, 0, sizeof(command));
 			return ret;
 		}
 		DEBUG_INFO("Added interface %s to tracked list\n", token);
@@ -528,7 +603,7 @@ static int sdc_tracked_if_handler(struct ctl_table *table, int write,
 		token = strsep(&work_str, " ");
 		if (!token) {
 			DEBUG_ERR("Missing interface name. Usage: echo 'del <ifname>' > /proc/sys/net/sdc/tracked_ifaces\n");
-			memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+			memset(command, 0, sizeof(command));
 			return -EINVAL;
 		}
 
@@ -536,11 +611,11 @@ static int sdc_tracked_if_handler(struct ctl_table *table, int write,
 		DEBUG_INFO("Deleted interface %s from tracked list\n", token);
 	} else {
 		DEBUG_ERR("Invalid command '%s'. Usage: echo 'add <ifname>' or 'del <ifname>' or 'clear' > /proc/sys/net/sdc/tracked_ifaces\n", token);
-		memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+		memset(command, 0, sizeof(command));
 		return -EINVAL;
 	}
 
-	memset(sdc_tracked_if_info, 0, sizeof(sdc_tracked_if_info));
+	memset(command, 0, sizeof(command));
 	return ret;
 }
 
@@ -555,6 +630,9 @@ static int sdc_macdb_handler(struct ctl_table *table, int write,
 			      void __user *buffer, size_t *lenp, loff_t *ppos)
 {
 	struct sdc_macdb_ctx *ctx = &sdc_ctx.macdb_ctx;
+	char sdc_macdb_info[SDC_MACDB_STR_LEN] = {0};
+	struct ctl_table command_table = *table;
+	u64 window_id = 0;
 	struct sdc_macdb_entry *entry;
 	char *work_str;
 	char *token;
@@ -566,7 +644,9 @@ static int sdc_macdb_handler(struct ctl_table *table, int write,
 	/*
 	 * Find the string, return an error if not found
 	 */
-	ret = proc_dostring(table, write, buffer, lenp, ppos);
+	/* proc_dostring and parsing must never share storage across callers. */
+	command_table.data = sdc_macdb_info;
+	ret = proc_dostring(&command_table, write, buffer, lenp, ppos);
 	if (ret) {
 		return ret;
 	}
@@ -575,15 +655,15 @@ static int sdc_macdb_handler(struct ctl_table *table, int write,
 		/*
 		 * Handle read operation - display all MAC entries
 		 */
-		spin_lock_bh(&sdc_ctx.lock);
+		spin_lock_bh(&ctx->lock);
 		hash_for_each(ctx->htable, bkt, entry, hnode) {
 			DEBUG_INFO("MAC: %pM  State: %s\n",
 					entry->mac,
-					entry->state == SDC_MACDB_MAC_STATE_INPROGRESS ?
+					READ_ONCE(entry->state) == SDC_MACDB_MAC_STATE_INPROGRESS ?
 					"INPROGRESS" : "COLLECTED");
 			count++;
 		}
-		spin_unlock_bh(&sdc_ctx.lock);
+		spin_unlock_bh(&ctx->lock);
 		DEBUG_INFO("Total MAC entries: %d\n", count);
 		*lenp = 0;
 		return ret;
@@ -592,7 +672,7 @@ static int sdc_macdb_handler(struct ctl_table *table, int write,
 	/*
 	 * Handle write operation - parse and execute command
 	 */
-	DEBUG_INFO("Input String: %s\n", sdc_macdb_info);
+	DEBUG_TRACE("Input String: %s\n", sdc_macdb_info);
 
 	work_str = sdc_macdb_info;
 	token = strsep(&work_str, " ");
@@ -603,10 +683,11 @@ static int sdc_macdb_handler(struct ctl_table *table, int write,
 		return -EINVAL;
 	}
 
-	if (!strncmp(token, "clear", 5)) {
+	if (!strcmp(token, "clear")) {
 		sdc_macdb_clear_collected(ctx);
 		DEBUG_INFO("Cleared all COLLECTED MAC entries\n");
-	} else if (!strncmp(token, "del", 3)) {
+	} else if (!strcmp(token, "del") || !strcmp(token, "delwin")) {
+		bool conditional = !strcmp(token, "delwin");
 		token = strsep(&work_str, " ");
 		if (!token) {
 			DEBUG_ERR("Missing MAC address. Usage: echo 'del <MAC>' > /proc/sys/net/sdc/macdb\n");
@@ -620,13 +701,26 @@ static int sdc_macdb_handler(struct ctl_table *table, int write,
 			return -EINVAL;
 		}
 
-		ret = sdc_macdb_del_by_mac(ctx, mac);
+		if (conditional) {
+			token = strsep(&work_str, " ");
+			if (!token || kstrtoull(token, 10, &window_id) || !window_id)
+				return -EINVAL;
+		}
+		ret = sdc_macdb_del_window(ctx, mac, window_id);
+		/* MACDB delete is intentionally idempotent.  Userspace may retry a
+		 * stale delete after an association/disassociation cycle has already
+		 * removed the collected entry. */
+		if (ret == -ENOENT) {
+			memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
+			return 0;
+		}
 		if (ret) {
 			DEBUG_ERR("Failed to delete MAC %pM. Error: %d\n", mac, ret);
 			memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
 			return ret;
 		}
-		DEBUG_INFO("Deleted MAC %pM from database\n", mac);
+		DEBUG_TRACE("MACDB release completed for MAC %pM window %llu\n",
+			    mac, (unsigned long long)window_id);
 	} else {
 		DEBUG_ERR("Invalid command '%s'. Usage: echo 'clear' or 'del <MAC>' > /proc/sys/net/sdc/macdb\n", token);
 		memset(sdc_macdb_info, 0, sizeof(sdc_macdb_info));
@@ -770,7 +864,7 @@ static struct ctl_table sdc_table[] = {
  */
 static int __init sdc_init(void)
 {
-	spin_lock_init(&sdc_ctx.lock);
+	int ret;
 	sdc_ctx.num_devs = 0;
 	sdc_ctx.buf_size = SDC_MACDB_BUF_SZ;
 	sdc_ctx.collection_timeout = SDC_MACDB_TIMER_TIMEOUT_SECS;
@@ -784,24 +878,33 @@ static int __init sdc_init(void)
 	atomic_set(&sdc_ctx.drop_tls, 0);
 	atomic_set(&sdc_ctx.drop_quic, 0);
 
-	/*
-	 * Register sysctl table at /proc/sys/net/sdc/
-	 */
+	sdc_macdb_init(&sdc_ctx.macdb_ctx);
+	ret = sdc_telemetry_init(&sdc_ctx.tele_ctx);
+	if (ret) {
+		DEBUG_ERR("Failed to initialize telemetry context: %d\n", ret);
+		return ret;
+	}
+	ret = register_netdevice_notifier(&sdc_netdev_notifier);
+	if (ret)
+		goto fail;
 	sdc_ctx.sysctl_header = register_sysctl("net/sdc", sdc_table);
 	if (!sdc_ctx.sysctl_header) {
-		DEBUG_ERR("Failed to register sysctl table for SDC\n");
-		return -ENOMEM;
+		unregister_netdevice_notifier(&sdc_netdev_notifier);
+		ret = -ENOMEM;
+		goto fail;
 	}
 
-	if (sdc_telemetry_init(&sdc_ctx.tele_ctx)) {
-		DEBUG_ERR("Failed to initialize telemetry context\n");
-		unregister_sysctl_table(sdc_ctx.sysctl_header);
-		return -ENOMEM;
-	}
-
-	sdc_macdb_init(&sdc_ctx.macdb_ctx);
 	DEBUG_INFO("SDC Module Loaded %s\n", SDC_BUILD_ID);
 	return 0;
+
+fail:
+	sdc_telemetry_quiesce();
+	sdc_clear_tracked_if();
+	/* Hook removal does not wait for packet callbacks in this tree. */
+	synchronize_net();
+	sdc_macdb_deinit(&sdc_ctx.macdb_ctx);
+	sdc_telemetry_deinit(&sdc_ctx.tele_ctx);
+	return ret;
 }
 
 /*
@@ -809,26 +912,17 @@ static int __init sdc_init(void)
  */
 static void __exit sdc_exit(void)
 {
-	struct sdc_tracked_if *tif;
-
-	/*
-	 * Unregister sysctl table
-	 */
-	if (sdc_ctx.sysctl_header) {
+	/* Stop control callbacks before removing their hooks and MAC entries. */
+	if (sdc_ctx.sysctl_header)
 		unregister_sysctl_table(sdc_ctx.sysctl_header);
-	}
+	sdc_telemetry_quiesce();
+	unregister_netdevice_notifier(&sdc_netdev_notifier);
+	sdc_clear_tracked_if();
+	/* Drain packet callbacks before retiring entries they can still use. */
+	synchronize_net();
 
-	for (int i = 0; i < SDC_MAX_IF; i++) {
-		tif = sdc_ctx.tif[i];
-		if (tif) {
-			nf_unregister_net_hook(&init_net, &tif->nf_ingress_hook);
-			nf_unregister_net_hook(&init_net, &tif->nf_egress_hook);
-			dev_put(tif->dev);
-		}
-	}
-
-	sdc_telemetry_deinit(&sdc_ctx.tele_ctx);
 	sdc_macdb_deinit(&sdc_ctx.macdb_ctx);
+	sdc_telemetry_deinit(&sdc_ctx.tele_ctx);
 	DEBUG_INFO("SDC Module unloaded %s\n", SDC_BUILD_ID);
 }
 

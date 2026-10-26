@@ -30,14 +30,16 @@ typedef enum {
 struct sdc_macdb_entry {
 	struct hlist_node hnode;	/* Hash list node for DB entry.*/
 	uint8_t mac[ETH_ALEN];		/* MAC address.*/
-	spinlock_t lock;		/* Spinlock for entry update. TODO: Check if this can be removed.*/
+	spinlock_t lock;		/* Protects state, counters and telemetry buffer. */
 	sdc_macdb_mac_state_t state;	/* Entry state denoting data is collected or not.*/
 	struct sdc_telemetry_buf *data;	/* Telemetry data.*/
 
 	refcount_t ref;			/* Reference count for entry*/
 	struct timer_list timer;	/* Timer to control time out for collecting data.*/
+	u16 data_capacity;	/* Immutable allocation limit for this window. */
+	u64 window_id;		/* Nonzero collection identity, also sent in telemetry. */
 
-	/* Per-device packet counters — incremented lock-free from ingress and egress hooks.
+	/* Per-device packet counters — updates and timer snapshots hold entry->lock.
 	 * Only counters not derivable from raw TLV counts are tracked here. */
 	atomic_t dhcp_discover_count;
 	atomic_t dhcp_offer_count;
@@ -65,14 +67,26 @@ struct sdc_macdb_entry {
  *	SDC MAC database context structure
  */
 struct sdc_macdb_ctx {
+	spinlock_t lock;	/* Protects hash membership, lookup/ref acquisition and IDs. */
 	DECLARE_HASHTABLE(htable, SDC_MACDB_HASH_BITS);
 };
 
 void sdc_macdb_deref(struct sdc_macdb_ctx *ctx, struct sdc_macdb_entry *entry);
+/* Lookup/create acquire the database lock internally and return a reference.
+ * Callers lock entry->lock for state/buffer access, unlock, then dereference.
+ * Never acquire the database lock while holding entry->lock. */
 struct sdc_macdb_entry *sdc_macdb_get(struct sdc_macdb_ctx *ctx, const uint8_t *mac);
 struct sdc_macdb_entry *sdc_macdb_get_or_create(struct sdc_macdb_ctx *ctx, const uint8_t *mac);
 void sdc_macdb_init(struct sdc_macdb_ctx *ctx);
 void sdc_macdb_deinit(struct sdc_macdb_ctx *ctx);
 void sdc_macdb_clear_collected(struct sdc_macdb_ctx *ctx);
 int sdc_macdb_del_by_mac(struct sdc_macdb_ctx *ctx, const uint8_t *mac);
+/* Userspace reads WINDOW_ID (little-endian u64) from each snapshot and writes
+ * "delwin <MAC> <ID>" when that collection can be released for another window.
+ * Retrying an old ID is safe even after a newer collection has completed: a
+ * mismatched ID is a successful no-op; an absent MAC returns -ENOENT, which
+ * the sysctl handler maps to success (already released). Matching active windows return
+ * -EBUSY. Legacy "del <MAC>" has no stale-request protection. The ID-aware
+ * consumer is maintained separately in the SDC userspace repository. */
+int sdc_macdb_del_window(struct sdc_macdb_ctx *ctx, const uint8_t *mac, u64 window_id);
 #endif
